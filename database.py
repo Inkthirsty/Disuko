@@ -1,4 +1,5 @@
 import json
+import os
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
@@ -23,7 +24,8 @@ def get_model_defaults(model):
     return defaults
 
 
-SQLALCHEMY_DATABASE_URL = "sqlite+aiosqlite:///./data.db"
+DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data.db")
+SQLALCHEMY_DATABASE_URL = f"sqlite+aiosqlite:///{DB_PATH}"
 
 engine = create_async_engine(SQLALCHEMY_DATABASE_URL, echo=False)
 

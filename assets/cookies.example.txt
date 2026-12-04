@@ -1,0 +1,1 @@
+# Copy to assets/cookies.txt (Netscape format) exported from a logged-in browser. Never commit the real file

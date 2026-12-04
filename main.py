@@ -1,4 +1,5 @@
-import discord, aiohttp, asyncio, logging, random, time, collections, io, platform, os, magic, re, json, hashlib, math, base64, qrcode, html, inspect, filetype, shutil, uvicorn
+# disuko
+import discord, aiohttp, asyncio, contextvars, logging, random, time, collections, io, platform, os, magic, re, json, hashlib, math, base64, qrcode, html, inspect, filetype, shutil, uvicorn
 from discord import app_commands, ui # sku, Entitlement
 from dotenv import dotenv_values
 from database import SessionLocal, engine, check_and_add_column
@@ -11,7 +12,7 @@ from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import RedirectResponse, JSONResponse, HTMLResponse, StreamingResponse
 from contextlib import asynccontextmanager
-from urllib.parse import urlencode, urlparse, parse_qs, unquote
+from urllib.parse import urlencode, urlparse, parse_qs, parse_qsl, unquote, quote
 from typing import List, Union
 from pathlib import Path
 from email.message import Message
@@ -23,7 +24,7 @@ from bs4 import BeautifulSoup, NavigableString
 
 # stuff that i dont wanna redefine later
 mime = magic.Magic(mime=True)
-environ = dotenv_values(".env")
+environ = dotenv_values(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 intents = discord.Intents.default()
 intents.message_content = True
 intents.members = True
@@ -91,8 +92,10 @@ if not os.path.exists(TEMP_FOLDER):
     print("creating temp folder")
     os.makedirs(TEMP_FOLDER)
 TESTING = platform.system() == "Windows"
+YTDLP_FIRST = bool(TESTING)
 FFMPEG = TESTING and r"""C:\Users\Max\AppData\Local\Microsoft\WinGet\Packages\yt-dlp.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\ffmpeg-N-124716-g054dffd133-win64-gpl\bin\ffmpeg.exe""" or "/home/slave/bin/ffmpeg"
-YT_DLP = TESTING and r"""C:\Users\Max\AppData\Local\Microsoft\WinGet\Packages\yt-dlp.yt-dlp_Microsoft.Winget.Source_8wekyb3d8bbwe\yt-dlp.exe""" or "/home/slave/bin/yt-dlp"
+# YT_DLP = TESTING and r"""C:\Users\Max\AppData\Local\Microsoft\WinGet\Packages\yt-dlp.yt-dlp_Microsoft.Winget.Source_8wekyb3d8bbwe\yt-dlp.exe""" or "yt-dlp" # "/home/slave/bin/yt-dlp"
+YT_DLP = "yt-dlp"
 DENO_PATH = TESTING and "deno" or "/home/slave/.deno/bin/deno"
 YT_KEY = environ.get("YTKEY")
 
@@ -114,40 +117,156 @@ class PreviewView(discord.ui.View):
         async def callback(self, interaction: discord.Interaction):
             await interaction.response.send_message(content=self.info, ephemeral=True)
 
-async def check_inboxes():
+INBOX_POLL_SECONDS = 5
+ACCOUNT_SWEEP_SECONDS = 60 * 10
+ORPHAN_GRACE_SECONDS = 60 * 10
+UNOWNED_EMAIL_CHANNEL = 1568059673683169451
+
+async def delete_smtp_account(session: aiohttp.ClientSession, address: str):
+    if TESTING:
+        print(f"Testing mode: not deleting smtp.dev account {address}")
+        return
+    async with session.get("https://api.smtp.dev/accounts", params={"address": address}) as response:
+        members = (await response.json()).get("member") or []
+    for member in members:
+        if (member.get("address") or "").lower() == address.lower():
+            async with session.delete(f"https://api.smtp.dev/accounts/{member.get('id')}") as response:
+                print(f"Deleted smtp.dev account {address}: {response.status}")
+
+def email_as_html(raw: bytes) -> bytes:
+    msg = BytesParser(policy=policy.default).parsebytes(raw)
+    body = msg.get_body(preferencelist=("html", "plain"))
+    content = body.get_content() if body else ""
+    if body and body.get_content_type() == "text/plain":
+        content = f"<pre>{html.escape(content)}</pre>"
+    title = html.escape(msg.get("subject", "Email"))
+    return f"<!doctype html><meta charset='utf-8'><title>{title}</title>{content}".encode("utf-8")
+
+async def archive_email(session: aiohttp.ClientSession, message: dict) -> str | None:
+    # Copies the message body to the vault so the "Open email" link still works after the message is deleted from smtp.dev
+    try:
+        async with session.get(f"https://api.smtp.dev{message.get('downloadUrl')}") as resp:
+            raw = await resp.read()
+        url = await upload_file(io.BytesIO(email_as_html(raw)), "html", file_name=f"{message.get('id') or int(time.time())}.html", mime_type="text/html; charset=utf-8")
+        return url if valid_url(url) else None
+    except Exception as error:
+        print(f"Could not archive email: {error!r}")
+        return None
+
+async def forward_unowned(session: aiohttp.ClientSession, address: str):
+    # Sends every message in an address nobody owns to the unowned channel, deleting each one after it's sent
+    async with session.get("https://api.smtp.dev/accounts", params={"address": address, "page": 1}) as response:
+        members = (await response.json()).get("member") or []
+    if not members:
+        return
+    channel = await client.fetch_channel(UNOWNED_EMAIL_CHANNEL)
+    for mailbox in members[0].get("mailboxes") or []:
+        for _ in range(200):
+            async with session.get(f"https://api.smtp.dev{mailbox.get('@id')}/messages?page=1") as response:
+                messages = (await response.json()).get("member") or []
+            if not messages:
+                break
+            message = messages[0]
+            author = message.get("from") or {}
+            embed = discord.Embed(
+                title=message.get("subject") or "(no subject)",
+                description=message.get("intro"),
+                color=discord.Color.greyple(),
+            )
+            embed.set_author(name=f"From: {author.get('name')} ({author.get('address')})")
+            embed.set_footer(text=f"To: {address}")
+            archived = await archive_email(session, message)
+            if archived:
+                embed.description = (embed.description or "") + f"\n[Open email]({archived})"
+            await channel.send(embed=embed)
+            await session.delete(f"https://api.smtp.dev{message.get('@id')}")
+
+CLEANUP_ENABLED = False  # set to True to let the sweep delete smtp.dev accounts nobody owns and saved emails that no longer exist
+RECONCILE_FILE = os.path.join(DIRECTORY, "reconcile_missing.json")
+
+def load_missing() -> dict:
+    # address -> time it was first seen missing from smtp.dev, kept on disk so restarts don't reset it
+    try:
+        with open(RECONCILE_FILE, encoding="utf-8") as file:
+            return json.load(file)
+    except Exception:
+        return {}
+
+def save_missing(marks: dict):
+    with open(RECONCILE_FILE, "w", encoding="utf-8") as file:
+        json.dump(marks, file)
+
+async def remove_missing_from_db(existing: set, grace: float = ORPHAN_GRACE_SECONDS):
+    # Drops saved addresses that smtp.dev no longer has, once they've been missing for the grace period
+    marks = load_missing()
+    now = time.time()
+    async with SessionLocal() as db_session:
+        users = (await db_session.execute(select(User))).scalars().all()
+        saved = {(e.get("email") or "").lower() for user in users for e in (user.emails or []) if e.get("email")}
+        missing_now = saved - existing
+        marks = {address: first_seen for address, first_seen in marks.items() if address in missing_now}
+        for address in missing_now:
+            marks.setdefault(address, now)
+        confirmed = {address for address in missing_now if now >= marks[address] + grace}
+        removed = 0
+        for user in users:
+            kept = [e for e in (user.emails or []) if (e.get("email") or "").lower() not in confirmed]
+            if len(kept) != len(user.emails or []):
+                for e in user.emails:
+                    if (e.get("email") or "").lower() in confirmed:
+                        print(f"Removing saved email {e.get('email')} from user {user.uid}")
+                removed += len(user.emails) - len(kept)
+                user.emails = kept
+                flag_modified(user, "emails")
+        if removed:
+            await db_session.commit()
+            print(f"Removed {removed} saved emails that no longer exist on smtp.dev")
+    save_missing({address: first_seen for address, first_seen in marks.items() if address not in confirmed})
+
+async def sweep_smtp_accounts():
+    # Clears smtp.dev accounts that no user's email list references, once they are older than the grace period
+    first_pass = True
     async with aiohttp.ClientSession(headers={"X-API-KEY": environ.get("SMTPAPIKEY")}) as session:
         while True:
             try:
-                params = {
-                    "page": 1
-                }
+                async with SessionLocal() as db_session:
+                    users = (await db_session.execute(select(User))).scalars().all()
+                    referenced = {(i.get("email") or "").lower() for user in users for i in (user.emails or [])}
+                stale = []
+                existing = set()
+                complete = False
+                page = 1
+                while page <= 200:
+                    async with session.get("https://api.smtp.dev/accounts", params={"page": page}) as response:
+                        members = (await response.json()).get("member") or []
+                    if not members:
+                        complete = True
+                        break
+                    for member in members:
+                        address = (member.get("address") or "").lower()
+                        existing.add(address)
+                        created = datetime.fromisoformat(member.get("createdAt").replace("Z", "+00:00")).timestamp()
+                        if address and not address.startswith("*@") and address not in referenced and time.time() > created + ORPHAN_GRACE_SECONDS:
+                            stale.append((member.get("id"), address))
+                    page += 1
+                if complete and CLEANUP_ENABLED:
+                    # On the first pass after startup nothing can be mid-creation, so missing addresses go straight away
+                    await remove_missing_from_db(existing, 0 if first_pass else ORPHAN_GRACE_SECONDS)
+                    first_pass = False
+                for account_id, address in (stale if CLEANUP_ENABLED and not TESTING else []):
+                    try:
+                        await forward_unowned(session, address)
+                        await session.delete(f"https://api.smtp.dev/accounts/{account_id}")
+                        print(f"Removed unowned account {address}")
+                    except Exception as error:
+                        print(f"Could not clear unowned account {address}: {error!r}")
+            except Exception as error:
+                print(f"Account sweep failed: {error!r}")
+            await asyncio.sleep(ACCOUNT_SWEEP_SECONDS)
 
-                toDelete = []
-
-                pages = None
-
-                while True:
-                    async with session.get("https://api.smtp.dev/accounts", params=params) as response:
-                        resp = await response.json()
-                        if not pages:
-                            pages = math.ceil(resp.get("totalItems") / len(resp.get("member")))
-                        for member in resp.get("member"):
-                            created = datetime.fromisoformat(member.get("createdAt")).timestamp()
-                            if member.get("used") == 0 and time.time() > created + (86400*3):
-                                toDelete.append(member.get("id"))
-                            elif member.get("address"):
-                                numbers = re.findall(r'\d+', member.get("address").split("@")[0])
-                                number = len(numbers) > 0 and int("".join(numbers))
-                                if number and len(str(number)) >= 10 and (time.time() > (int(str(number)[:10]) + (24*72))):
-                                    toDelete.append(member.get("id"))
-                        params["page"] += 1
-                        if pages and params["page"] > pages:
-                            break
-                
-                for emailId in toDelete:
-                    await session.delete(f"https://api.smtp.dev/accounts/{emailId}")
-            except Exception:
-                pass
+async def check_inboxes():
+    async with aiohttp.ClientSession(headers={"X-API-KEY": environ.get("SMTPAPIKEY")}) as session:
+        while True:
 
             async with SessionLocal() as db_session:
                 try:
@@ -156,6 +275,11 @@ async def check_inboxes():
                     for user in users:
                         newEmails = [i for i in (user.emails or []) if i.get("temp") == None or time.time() < i.get("temp")]
                         deleted = []
+                        for expired in [i for i in (user.emails or []) if i.get("temp") and time.time() >= i.get("temp")]:
+                            try:
+                                await delete_smtp_account(session, expired.get("email"))
+                            except Exception as error:
+                                print(f"Could not delete expired {expired.get('email')}: {error!r}")
                         for email in newEmails:
                             try:
                                 params = {
@@ -185,48 +309,56 @@ async def check_inboxes():
                                                         )
                                                         author = message.get("from")
                                                         sender = author.get("address").lower()
-                                                        if sender in user.blockedEmails:
-                                                            await session.delete(f"https://api.smtp.dev{message.get('@id')}")
-                                                            continue
+#                                                        if sender in user.blockedEmails:
+#                                                            await session.delete(f"https://api.smtp.dev{message.get('@id')}")
+#                                                            continue
                                                         embed.set_author(
                                                             name=f"From: {author.get('name')} ({author.get('address')})"
                                                         )
-                                                        params = urlencode({"url": message.get('downloadUrl')})
-                                                        embed.description = (embed.description or "") + f"\n[Open email](https://disuko.inkthirsty.xyz/view-email?{params})"
+                                                        archived = await archive_email(session, message)
+                                                        if archived:
+                                                            link = archived
+                                                        else:
+                                                            link = f"https://disuko.inkthirsty.xyz/view-email?{urlencode({'url': message.get('downloadUrl')})}"
+                                                        embed.description = (embed.description or "") + f"\n[Open email]({link})"
                                                         recipients = [i.get("address") for i in message.get("to") if i.get("address").split("@")[0].replace(".", "").lower() == email.get("email").split("@")[0].lower()]
                                                         embed.set_footer(text=len(recipients) > 0 and recipients[0] or email.get("email"))
 
-                                                        class View(discord.ui.View):
-                                                            def __init__(self, sender: str):
-                                                                super().__init__()
-                                                                self.sender = sender
-                                                                self.timeout = None
-
-                                                            @discord.ui.button(style=discord.ButtonStyle.grey, label="Block Sender", emoji="🚫")
-                                                            async def blocklmao(self, interaction: discord.Interaction, button: discord.ui.Button):
-                                                                if interaction.user == discordUser:
-                                                                    async with SessionLocal() as db_local_session:
-                                                                        individual = await get_data(discordUser)
-                                                                        blocked = individual.blockedEmails.copy()
-                                                                        if self.sender in blocked:
-                                                                            await interaction.response.send_message(f"`{self.sender}` is already on your block list (how did you even get this to happen?)", ephemeral=True)
-                                                                        else:
-                                                                            individual.blockedEmails = (individual.blockedEmails + [self.sender]).copy()
-                                                                            db_local_session.add(individual)
-                                                                            await db_local_session.commit()
-                                                                            await interaction.response.send_message(f"Added `{self.sender}` to block list (remove with /email unblock)", ephemeral=True)
-
-                                                            """
-                                                            @discord.ui.button(style=discord.ButtonStyle.red, label="Delete", emoji="🗑️")
-                                                            async def deletemsg(self, interaction: discord.Interaction, button: discord.ui.Button):
-                                                                if interaction.user == discordUser:
-                                                                    async with aiohttp.ClientSession(headers={"X-API-KEY": environ.get("SMTPAPIKEY")}) as session:
-                                                                        await session.delete(f"https://api.smtp.dev{message.get('@id')}")
-                                                                        await interaction.delete_original_response()
-                                                            """
-
-                                                        await discordUser.send(embed=embed, view=View(sender))
-                                                        await session.patch(f"https://api.smtp.dev{message.get('@id')}", json={"isRead":True}, headers={"Content-Type": "application/merge-patch+json", "X-API-KEY": environ.get("SMTPAPIKEY")})
+#                                                        class View(discord.ui.View):
+#                                                            def __init__(self, sender: str):
+#                                                                super().__init__()
+#                                                                self.sender = sender
+#                                                                self.timeout = None
+#
+#                                                            @discord.ui.button(style=discord.ButtonStyle.grey, label="Block Sender", emoji="🚫")
+#                                                            async def blocklmao(self, interaction: discord.Interaction, button: discord.ui.Button):
+#                                                                if interaction.user == discordUser:
+#                                                                    async with SessionLocal() as db_local_session:
+#                                                                        individual = await get_data(discordUser)
+#                                                                        blocked = individual.blockedEmails.copy()
+#                                                                        if self.sender in blocked:
+#                                                                            await interaction.response.send_message(f"`{self.sender}` is already on your block list (how did you even get this to happen?)", ephemeral=True)
+#                                                                        else:
+#                                                                            individual.blockedEmails = (individual.blockedEmails + [self.sender]).copy()
+#                                                                            db_local_session.add(individual)
+#                                                                            await db_local_session.commit()
+#                                                                            await interaction.response.send_message(f"Added `{self.sender}` to block list (remove with /email unblock)", ephemeral=True)
+#
+#                                                            """
+#                                                            @discord.ui.button(style=discord.ButtonStyle.red, label="Delete", emoji="🗑️")
+#                                                            async def deletemsg(self, interaction: discord.Interaction, button: discord.ui.Button):
+#                                                                if interaction.user == discordUser:
+#                                                                    async with aiohttp.ClientSession(headers={"X-API-KEY": environ.get("SMTPAPIKEY")}) as session:
+#                                                                        await session.delete(f"https://api.smtp.dev{message.get('@id')}")
+#                                                                        await interaction.delete_original_response()
+#                                                            """
+#
+#                                                        await discordUser.send(embed=embed, view=View(sender))
+                                                        await discordUser.send(embed=embed)
+                                                        if archived and not TESTING:
+                                                            await session.delete(f"https://api.smtp.dev{message.get('@id')}")
+                                                        else:
+                                                            await session.patch(f"https://api.smtp.dev{message.get('@id')}", json={"isRead":True}, headers={"Content-Type": "application/merge-patch+json", "X-API-KEY": environ.get("SMTPAPIKEY")})
                                                         await asyncio.sleep(1)
                                                     except Exception:
                                                         import traceback
@@ -241,7 +373,7 @@ async def check_inboxes():
                             await db_session.commit()
                 except Exception:
                     pass
-            await asyncio.sleep(10)
+            await asyncio.sleep(INBOX_POLL_SECONDS)
 
 @asynccontextmanager
 async def lifespan(api: FastAPI):
@@ -254,6 +386,7 @@ async def lifespan(api: FastAPI):
     asyncio.create_task(client.start(environ.get("TOKEN")))
     asyncio.create_task(clean())
     asyncio.create_task(check_inboxes())
+    asyncio.create_task(sweep_smtp_accounts())
     yield
 
 async def clean():
@@ -529,6 +662,9 @@ def buffer_to_mimetype(buffer: io.BytesIO) -> str:
     buffer.seek(0)
     return mimetype
 
+def buffer_extension(buffer: io.BytesIO) -> str | None:
+    return guess_format(buffer_to_mimetype(buffer))
+
 def guess_format(mimetype: str) -> str:
     with open(os.path.join(DIRECTORY, "assets/formats.json")) as file:
         data = json.load(file)
@@ -589,6 +725,7 @@ async def upload_file(
     # vault: bool = False,
     interaction: discord.Interaction = None,
     text: str = None,
+    mime_type: str = None,
 ) -> str:
     if not file_name:
         if isinstance(content, str):
@@ -627,6 +764,9 @@ async def upload_file(
         content_type = filetype.guess_mime(buffer) or 'application/octet-stream'
         buffer.seek(0)
     
+    if mime_type:
+        content_type = mime_type
+
     async with aiohttp.ClientSession(
         timeout=timeout,
         cookies={"api_key": API_KEY},
@@ -726,40 +866,51 @@ async def upload_file(
                 return None
 
 async def insta_proxy(url):
-    """
-    try:
-        print("pre-test")
-        pretest = await Downloader.instagram2(url)
-        print("url", pretest)
-        soup = BeautifulSoup(html, 'html.parser')
-        script = soup.find('script', {'id': 'discord:component-embed'})
-        data = json.loads(script.string)
-        new_url = data['component']['components'][1]['items'][0]['media']['url']
-        print("newurl:", new_url)
-        return new_url
-    except Exception as err:
-        import traceback
-        print("ERRORFUCK", traceback.format_exc())
-    """
+    tests = [
+        "embeds.now/instagram.com", "instagramfix.com", "kirkstagram.com"
+    ]
     headers = {
-        "User-Agent": "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)",
-        "Accept-Encoding": "gzip, deflate, br",
+        ":scheme": "https",
+        "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+        "accept-encoding": "gzip, deflate, br, zstd",
+        "accept-language": "en-GB,en-US;q=0.9,en;q=0.8",
+        "cache-control": "no-cache",
+        "pragma": "no-cache",
+        "priority": "u=0, i",
+        "sec-ch-ua": "\"Google Chrome\";v=\"155\", \"Chromium\";v=\"155\", \"Not(A:Brand\";v=\"24\"",
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": "\"Windows\"",
+        "sec-fetch-dest": "document",
+        "sec-fetch-mode": "navigate",
+        "sec-fetch-site": "none",
+        "sec-fetch-user": "?1",
+        "upgrade-insecure-requests": "1",
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36",
     }
-    async with aiohttp.ClientSession(headers=headers) as session:   
-        try:
-            new_url = url.replace("instagram.com", "instagramfix.com")
-            print(url, "->", new_url)
-            async with session.get(new_url, headers=headers, ssl=False) as resp:
-                html = await resp.text()
-                soup = BeautifulSoup(html, 'html.parser')
-                script = soup.find('script', {'id': 'discord:component-embed'})
-                data = json.loads(script.string)
-                new_url = data['component']['components'][1]['items'][0]['media']['url']
-                print("newurl:", new_url)
-                return new_url
-        except Exception as err:
-            import traceback
-            print("ERRORFUCK", traceback.format_exc())
+    async with aiohttp.ClientSession(headers=headers) as session:
+        for test in tests:
+            try:
+                # new_url = url.replace("instagram.com", "instagramfix.com")
+                new_url = url.replace("instagram.com", test)
+                print(url, "->", new_url)
+                async with session.get(new_url, headers=headers, ssl=False) as resp:
+                    html = await resp.text()
+                    soup = BeautifulSoup(html, 'html.parser')
+                    print(soup)
+                    script = soup.find('script', {'id': 'discord:component-embed'})
+                    print(new_url, script)
+                    data = json.loads(script.string)
+                    new_url = data['component']['components'][1]['items'][0]['media']['url']
+                    print("newurl:", new_url)
+                    try:
+                        async with session.get(new_url) as resp:
+                            return str(resp.url)
+                    except Exception:
+                        pass
+                    return new_url
+            except Exception as err:
+                import traceback
+                print("ERRORFUCK", traceback.format_exc())
     async with aiohttp.ClientSession() as session:
         async def get_new_url(url):
             try:
@@ -767,17 +918,16 @@ async def insta_proxy(url):
                 path = parsed.path + ("?" + parsed.query if parsed.query else "")
                 
                 webhooks = environ.get("WEBHOOKS").strip().split(" ")
-                proxies = ["instagramfix.com", "kirkstagram.com",] * 5 + ["kkinstagram.com"]
+                proxies = list(dict.fromkeys(PROXY_MAP["instagram.com"]))
 
                 messages = {}
+                lol = time.time()
                 
-                for i in range(5):
+                for i in range(2):
                     for proxy in proxies:
                         separator = "&" if "?" in path else "?"
-                        if i < 1:
-                            test_url = f"https://{proxy}{path}"
-                        else:
-                            test_url = f"https://{proxy}{path}{separator}adamisgay={time.time()}"
+                        # test_url = f"https://{proxy}{path}{separator}adamisgay={time.time()}"
+                        test_url = f"https://{proxy}{path}{separator}adamisgay={lol}"
                         try:
                             webhook = discord.Webhook.from_url(url=random.choice(webhooks), session=session)
                             message = messages.get(proxy)
@@ -785,7 +935,8 @@ async def insta_proxy(url):
                                 message = await webhook.send(test_url, wait=True)
                             await asyncio.sleep(1)
                             new_msg = await webhook.fetch_message(message.id)
-                            # print(test_url, new_msg.embeds)
+                            print("components:", test_url, new_msg.components)
+                            
                             for embed in new_msg.embeds:
                                 print(embed, embed.image, embed.video, embed.url, embed.thumbnail, embed.provider)
                                 video = embed.video
@@ -802,7 +953,7 @@ async def insta_proxy(url):
                     await asyncio.sleep(1)
             except Exception:
                 return url
-        for i in range(5):
+        for _ in range(5):
             attempt = await get_new_url(url)
             if attempt is not None and attempt != url:
                 try:
@@ -851,10 +1002,473 @@ async def attempt_embed(url):
                 return io.BytesIO(await resp.read())
     return url
 
+# Per-command log of download steps, shown in the error message when a download fails
+download_log = contextvars.ContextVar("download_log", default=None)
+download_progress = contextvars.ContextVar("download_progress", default=None)
+
+async def report_progress(bytes_read: int):
+    callback = download_progress.get()
+    if callback:
+        await callback(bytes_read)
+
+def log_download(message: str):
+    print(message)
+    entries = download_log.get()
+    if entries is not None:
+        entries.append(message)
+
+async def get_embed_proxy_url(url: str, attempts: int = 1) -> str | None:
+    # Sends the link to a webhook so Discord builds an embed. Each attempt uses a new adamisgay param, so Discord doesn't reuse an old embed
+    async with aiohttp.ClientSession() as session:
+        webhooks = environ.get("WEBHOOKS").strip().split(" ")
+        for _ in range(attempts):
+            separator = "&" if "?" in url else "?"
+            test_url = f"{url}{separator}adamisgay={time.time()}"
+            webhook = discord.Webhook.from_url(url=random.choice(webhooks), session=session)
+            message = await webhook.send(test_url, wait=True)
+            for _ in range(10):
+                await asyncio.sleep(2)
+                new_msg = await webhook.fetch_message(message.id)
+                for embed in new_msg.embeds:
+                    video = embed.video
+                    if video and video.proxy_url:
+                        return video.proxy_url
+                    thumbnail = embed.thumbnail
+                    if thumbnail and thumbnail.proxy_url:
+                        return thumbnail.proxy_url
+    return None
+
+# Image-only backups, they fetch the image from their own servers and return it
+IMAGE_BACKUP_PROXIES = [
+    "https://external-content.duckduckgo.com/iu/?u={url}",
+    "https://wsrv.nl/?url={url}",
+]
+
+async def try_image_backups(session: aiohttp.ClientSession, image_url: str) -> str | None:
+    # Each image proxy is tried in turn. One failing doesn't stop the others. The last one is DuckDuckGo wrapping wsrv
+    wrapped = f"https://wsrv.nl/?url={quote(image_url, safe='')}"
+    candidates = [template.format(url=quote(image_url, safe="")) for template in IMAGE_BACKUP_PROXIES]
+    candidates.append(f"https://external-content.duckduckgo.com/iu/?u={quote(wrapped, safe='')}")
+    for candidate in candidates:
+        host = candidate.split("/")[2]
+        try:
+            async with session.get(candidate, allow_redirects=True) as resp:
+                content_type = resp.headers.get("Content-Type", "")
+                log_download(f"image backup {host}: status {resp.status}, type {content_type!r}")
+                if resp.status == 200 and content_type.startswith("image/") and "svg" not in content_type:
+                    return candidate
+        except Exception as err:
+            log_download(f"image backup {host} error: {type(err).__name__}: {err!r}")
+    return None
+
+def instagram_post_urls(shortcode: str, index: int) -> list:
+    return [f"https://{proxy}/p/{shortcode}/{index}" for proxy in PROXY_MAP["instagram.com"]]
+
+async def get_embed_proxy_urls(urls: list) -> dict:
+    # Sends up to 5 links in one webhook message, so Discord builds their embeds together. Returns {link: proxy url}
+    found = {}
+    webhooks = environ.get("WEBHOOKS").strip().split(" ")
+    async with aiohttp.ClientSession() as session:
+        for start in range(0, len(urls), 5):
+            batch = urls[start:start + 5]
+            stamp = time.time()
+            content = "\n".join(f"{url}{'&' if '?' in url else '?'}adamisgay={stamp}" for url in batch)
+            webhook = discord.Webhook.from_url(url=random.choice(webhooks), session=session)
+            message = await webhook.send(content, wait=True)
+            for _ in range(10):
+                await asyncio.sleep(2)
+                new_msg = await webhook.fetch_message(message.id)
+                for embed in new_msg.embeds:
+                    proxy = (embed.video and embed.video.proxy_url) or (embed.thumbnail and embed.thumbnail.proxy_url)
+                    if not proxy or not embed.url:
+                        continue
+                    for url in batch:
+                        if url not in found and url in embed.url:
+                            found[url] = proxy
+                            break
+                if all(url in found for url in batch):
+                    break
+    log_download(f"discord embeds found: {len(found)} of {len(urls)}")
+    return found
+
+async def raw_fix_link(url: str, page: int | None) -> str | None:
+    # A proxy that serves the file itself. Only returned after it's checked to really be an image or video
+    clean, _ = clean_social_url(url)
+    parsed = urlparse(clean)
+    domain = parsed.netloc.lower().replace("www.", "")
+    if domain == "instagram.com":
+        match = re.search(r"/(?:p|reels?|tv)/([\w-]+)", parsed.path)
+        if not match:
+            return None
+        img_index = parse_qs(parsed.query).get("img_index", [""])[0]
+        index = page or (int(img_index) if img_index.isdigit() else 1)
+        candidate = f"https://d.oginstagram.com/p/{match.group(1)}/{index}"
+    elif domain == "bsky.app":
+        candidate = f"https://d.bskye.app{parsed.path}"
+    else:
+        return None
+    try:
+        async with aiohttp.ClientSession(headers={"User-Agent": DISCORD_USER_AGENT}, timeout=aiohttp.ClientTimeout(total=20)) as session:
+            async with session.get(candidate, allow_redirects=True) as resp:
+                if resp.status == 200 and resp.headers.get("Content-Type", "").startswith(("image/", "video/")):
+                    return candidate
+    except Exception as err:
+        log_download(f"raw fix check error: {type(err).__name__}: {err!r}")
+    return None
+
+async def proxy_fallbacks(image_url: str, post_urls: tuple = ()) -> str | None:
+    # Image proxies first, since they fetch the image themselves. Then the Discord embeds, sent together. A result is only returned if it's really an image or video
+    async with aiohttp.ClientSession(headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"}, timeout=aiohttp.ClientTimeout(total=60)) as session:
+        backup = await try_image_backups(session, image_url)
+        if backup:
+            return backup
+        candidates = [*post_urls, image_url]
+        found = await get_embed_proxy_urls(candidates)
+        for candidate in candidates:
+            proxy = found.get(candidate)
+            if not proxy:
+                continue
+            try:
+                async with session.get(proxy, allow_redirects=True) as resp:
+                    if resp.status == 200 and resp.headers.get("Content-Type", "").startswith(("image/", "video/")):
+                        return proxy
+                    log_download(f"discord embed url not media: status {resp.status}")
+            except Exception as err:
+                log_download(f"discord embed url error: {type(err).__name__}: {err!r}")
+    return None
+
+async def try_kkinstagram_first(shortcode: str) -> str | None:
+    # kkinstagram's first slide isn't cropped like instagramfix's, so page 1 tries it first
+    try:
+        async with aiohttp.ClientSession(headers={"User-Agent": DISCORD_USER_AGENT}, timeout=aiohttp.ClientTimeout(total=20)) as session:
+            async with session.get(f"https://kkinstagram.com/p/{shortcode}/?img_index=1") as resp:
+                soup = BeautifulSoup(await resp.text(), "html.parser")
+            tag = soup.find("meta", property="og:image")
+            if not tag or not tag.get("content"):
+                log_download("kkinstagram: no image in response")
+                return None
+            image = tag["content"]
+            async with session.get(image, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"}) as resp:
+                if resp.status == 200 and resp.headers.get("Content-Type", "").startswith("image/"):
+                    log_download(f"kkinstagram image: {image}")
+                    return image
+                log_download(f"kkinstagram image not usable: status {resp.status}")
+    except Exception as err:
+        log_download(f"kkinstagram error: {type(err).__name__}: {err!r}")
+    return None
+
+async def try_story_proxies(url: str) -> str | None:
+    # d.oginstagram returns the story file itself. fxinstagram gives the video in its metadata
+    match = re.search(r"/stories/([\w.]+)/(\d+)", urlparse(url).path)
+    if not match:
+        return None
+    user, story_id = match.groups()
+    try:
+        async with aiohttp.ClientSession(headers={"User-Agent": DISCORD_USER_AGENT}, timeout=aiohttp.ClientTimeout(total=30)) as session:
+            async with session.get(f"https://d.oginstagram.com/stories/{user}/{story_id}", allow_redirects=True) as resp:
+                content_type = resp.headers.get("Content-Type", "")
+                if resp.status == 200 and content_type.startswith(("image/", "video/")):
+                    log_download(f"story media: {resp.url}")
+                    return str(resp.url)
+                log_download(f"d.oginstagram story: status {resp.status}, type {content_type!r}")
+            async with session.get(f"https://www.fxinstagram.com/stories/{user}/{story_id}") as resp:
+                soup = BeautifulSoup(await resp.text(), "html.parser")
+            video = soup.find("meta", property="og:video")
+            if video and video.get("content"):
+                log_download(f"fxinstagram story video: {video['content']}")
+                return video["content"]
+            log_download("fxinstagram story: no video in response")
+    except Exception as err:
+        log_download(f"story proxy error: {type(err).__name__}: {err!r}")
+    return None
+
+async def try_instagramfix_images(url: str, page: int = None):
+    # Posts: instagramfix first, then d.oginstagram, then kkinstagram for slide 1, then the embed and image fallbacks
+    match = re.search(r"/(?:p|reels?|tv)/([\w-]+)", urlparse(url).path)
+    if not match:
+        return None
+    shortcode = match.group(1)
+    img_index = parse_qs(urlparse(url).query).get("img_index", [""])[0]
+    index = page or (int(img_index) if img_index.isdigit() else 1)
+    browser_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+    proxy_url = f"https://instagramfix.com/images/{shortcode}/{index}"
+    started = time.time()
+    log_download(f"instagramfix request: {proxy_url}")
+    async with aiohttp.ClientSession(headers={"User-Agent": browser_ua}, timeout=aiohttp.ClientTimeout(total=300)) as session:
+        try:
+            # /images also serves videos, it redirects to the media file
+            async with session.get(proxy_url, allow_redirects=True) as resp:
+                content_type = resp.headers.get("Content-Type", "")
+                log_download(f"instagramfix response: status {resp.status}, type {content_type!r}, final {resp.url}, {time.time() - started:.2f}s")
+                if content_type.startswith(("image/", "video/")):
+                    return str(resp.url)
+                try:
+                    body = (await resp.text())[:300]
+                except Exception:
+                    body = "<unreadable>"
+                log_download(f"instagramfix not media. body: {body!r}")
+        except Exception as err:
+            log_download(f"instagramfix error: {type(err).__name__}: {err!r}")
+    async with aiohttp.ClientSession(headers={"User-Agent": browser_ua}, timeout=aiohttp.ClientTimeout(total=30)) as session:
+        for raw_host in ("d.oginstagram.com", "d.zzinstagram.com"):
+            try:
+                async with session.get(f"https://{raw_host}/p/{shortcode}/{index}", allow_redirects=True) as resp:
+                    content_type = resp.headers.get("Content-Type", "")
+                    if resp.status == 200 and content_type.startswith(("image/", "video/")):
+                        log_download(f"{raw_host} media: {resp.url}")
+                        return str(resp.url)
+                    log_download(f"{raw_host}: status {resp.status}, type {content_type!r}")
+            except Exception as err:
+                log_download(f"{raw_host} error: {type(err).__name__}: {err!r}")
+    if index == 1:
+        kkinstagram_image = await try_kkinstagram_first(shortcode)
+        if kkinstagram_image:
+            return kkinstagram_image
+    return await proxy_fallbacks(proxy_url, instagram_post_urls(shortcode, index))
+
+async def embed_proxy_fallback(url: str) -> str | None:
+    try:
+        proxy = await get_embed_proxy_url(url)
+    except Exception as err:
+        log_download(f"discord embed error: {type(err).__name__}: {err!r}")
+        return None
+    log_download(f"discord embed proxy: {proxy}")
+    return proxy
+
+TIKTOK_PROXIES = ["tiktokfix.com", "fixtiktok.com"]
+
+async def try_tiktok_proxies(url: str, page: int = None) -> str | None:
+    # The mirrors serve their og:video link to the Discord User-Agent, and that link also works with a browser User-Agent
+    match = re.search(r"/@([\w.-]+)/(?:video|photo)/(\d+)", urlparse(url).path)
+    if not match:
+        return None
+    username, post_id = match.groups()
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"}
+    is_photo = "/photo/" in urlparse(url).path
+    async with aiohttp.ClientSession(headers=headers, timeout=aiohttp.ClientTimeout(total=60)) as session:
+        for host in ([] if is_photo else TIKTOK_PROXIES):
+            try:
+                async with session.get(f"https://{host}/@{username}/video/{post_id}") as resp:
+                    page_html = await resp.text()
+                video = BeautifulSoup(page_html, "html.parser").find("meta", property="og:video")
+                if video and video.get("content"):
+                    log_download(f"tiktok proxy {host}: {video['content']}")
+                    return video["content"]
+                log_download(f"tiktok proxy {host}: no video in response, status {resp.status}")
+            except Exception as err:
+                log_download(f"tiktok proxy {host} error: {type(err).__name__}: {err!r}")
+        # embeds.now media links: a video is <id>.mp4, a photo is <id>/<slide>.jpg
+        candidates = [f"https://embeds.now/media/tt/{post_id}/{page or 1}.jpg"] if is_photo else [f"https://embeds.now/media/tt/{post_id}.mp4"]
+        for candidate in candidates:
+            try:
+                async with session.get(candidate, allow_redirects=True) as resp:
+                    content_type = resp.headers.get("Content-Type", "")
+                    log_download(f"tiktok media {candidate}: status {resp.status}, type {content_type!r}")
+                    if resp.status == 200 and content_type.startswith(("video/", "image/")):
+                        return candidate
+            except Exception as err:
+                log_download(f"tiktok media {candidate} error: {type(err).__name__}: {err!r}")
+    return None
+
+DISCORD_USER_AGENT = "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"
+
+async def fetch_proxy_media(url: str) -> dict | None:
+    # vxreddit and vxthreads return the post's title, caption and media links to the Discord User-Agent.
+    # When a proxy has no media for a post, the original site is checked the same way
+    parsed = urlparse(url)
+    host = parsed.netloc.lower().replace("www.", "")
+    site = REVERSE_PROXY_MAP.get(host, host)
+    if site not in ("reddit.com", "threads.com"):
+        return None
+
+    def read(soup, name):
+        tag = soup.find("meta", property=name)
+        return tag.get("content") if tag else None
+
+    def media_in(soup):
+        video = read(soup, "og:video")
+        return ([video] if video else []) + [tag.get("content") for tag in soup.find_all("meta", property="og:image")]
+
+    try:
+        async with aiohttp.ClientSession(headers={"User-Agent": DISCORD_USER_AGENT}, timeout=aiohttp.ClientTimeout(total=30)) as session:
+            async with session.get(f"https://{PROXY_MAP[site][0]}{parsed.path}") as resp:
+                proxy_soup = BeautifulSoup(await resp.text(), "html.parser")
+            media = [item for item in media_in(proxy_soup) if item]
+            origin_soup = None
+            if not media:
+                async with session.get(f"https://www.{site}{parsed.path}") as resp:
+                    origin_soup = BeautifulSoup(await resp.text(), "html.parser")
+                media = [item for item in media_in(origin_soup) if item]
+    except Exception as err:
+        print(f"Could not read {url} from the proxy: {err!r}")
+        return None
+    soup = proxy_soup if read(proxy_soup, "og:title") else (origin_soup or proxy_soup)
+    if site == "reddit.com":
+        poster = re.search(r"(?<![A-Za-z])u/([A-Za-z0-9_-]+)", str(soup))
+        subreddit = re.search(r"/r/([\w]+)/", parsed.path)
+        author = poster.group(1) if poster else (subreddit.group(1) if subreddit else None)
+        title = read(soup, "og:title")
+    else:
+        username = re.search(r"/@([\w.-]+)/", parsed.path)
+        author = username.group(1) if username else None
+        title = None
+    caption = (read(soup, "og:description") or "").split("\n")[0]  # the first line is the caption, the rest is likes and views
+    return {"media": media, "author": author, "title": title or caption}
+
+def youtube_media_url(url: str) -> str | None:
+    # iv.igerman.cc serves the 360p MP4 directly for a video id
+    video_id = (parse_qs(urlparse(clean_social_url(url)[0]).query).get("v") or [None])[0]
+    return f"https://iv.igerman.cc/latest_version?id={video_id}&itag=18&local=true" if video_id else None
+
+async def embed_names(url: str, site: str) -> tuple:
+    parsed = urlparse(url)
+    segments = [part for part in parsed.path.split("/") if part]
+    try:
+        async with aiohttp.ClientSession(headers={"User-Agent": DISCORD_USER_AGENT}, timeout=aiohttp.ClientTimeout(total=15)) as session:
+            async with session.get(f"https://{PROXY_MAP[site][0]}{parsed.path}") as resp:
+                soup = BeautifulSoup(await resp.text(), "html.parser")
+        tag = soup.find("meta", property="og:title")
+        title = tag.get("content") if tag else None
+    except Exception as err:
+        print(f"Could not read names from {url}: {err!r}")
+        return None, None
+    if site == "facebook.com":
+        return title, None  # Facebook's metadata title is the poster's name
+    if site == "pixiv.net" and title and " by " in title:
+        work, _, artist = title.rpartition(" by ")
+        return artist.strip("() @"), work
+    if site == "tumblr.com":
+        return (segments[0] if segments else None), (segments[-1].replace("-", " ") if len(segments) > 1 else None)
+    if site == "pinterest.com":
+        description = soup.find("meta", property="og:description")
+        caption = (description.get("content") or "").split("\n")[0] if description else None
+        author = re.search(r"\(@([^)]+)\)", title or "")
+        return (author.group(1) if author else None), caption
+    if site == "bsky.app":
+        return (segments[1] if len(segments) > 1 else None), None  # the handle from /profile/<handle>/post/<id>
+    if site == "truthsocial.com":
+        return (segments[0].lstrip("@") if segments else None), None
+    return (segments[0] if segments else None), title  # DeviantArt: the user is the first path part
+
+async def try_embed_proxy(url: str, page: int = None) -> str | None:
+    # Embed proxies return the media in their metadata to the Discord User-Agent. A site's proxies are tried in order
+    parsed = urlparse(url)
+    host = parsed.netloc.lower().replace("www.", "")
+    site = REVERSE_PROXY_MAP.get(host, host)
+    async with aiohttp.ClientSession(headers={"User-Agent": DISCORD_USER_AGENT}, timeout=aiohttp.ClientTimeout(total=30)) as session:
+        for proxy in PROXY_MAP[site]:
+            try:
+                async with session.get(f"https://{proxy}{parsed.path}" + (f"?{parsed.query}" if parsed.query else "")) as resp:
+                    soup = BeautifulSoup(await resp.text(), "html.parser")
+            except Exception as err:
+                log_download(f"{proxy} error: {type(err).__name__}: {err!r}")
+                continue
+            media = [tag.get("content") for tag in soup.find_all("meta", property=("og:video", "og:image")) if tag.get("content")]
+            if not media:
+                log_download(f"{proxy}: no media in response")
+                continue
+            index = min((page or 1) - 1, len(media) - 1)
+            log_download(f"{proxy} media {index + 1} of {len(media)}: {media[index]}")
+            return media[index]
+    return None
+
+async def try_social_media(url: str, page: int = None) -> str | None:
+    info = await fetch_proxy_media(url)
+    if not info or not info["media"]:
+        return None
+    index = min((page or 1) - 1, len(info["media"]) - 1)
+    log_download(f"social media {index + 1} of {len(info['media'])}: {info['media'][index]}")
+    return info["media"][index]
+
 Downloader.instagram = insta_proxy
 Downloader.klipy = attempt_embed
 
-async def download_file(url: str, mbLimit: float = None, get_filename: bool = False, forced_format: str = None) -> io.BytesIO:
+def clean_name_part(text: str, limit: int) -> str:
+    cleaned = re.sub(r"https?://\S+", "", text or "")
+    cleaned = re.sub(r"[^A-Za-z0-9 _-]", "", cleaned).strip()
+    return re.sub(r"\s+", "_", cleaned)[:limit].strip("_-")
+
+def descriptive_name(author: str | None, title: str | None, extension: str) -> str | None:
+    parts = [part for part in (clean_name_part(author, 30), clean_name_part(title, 60)) if part]
+    return f"{'_-_'.join(parts)}.{extension}" if parts else None
+
+async def oginstagram_names(url: str) -> tuple[str | None, str | None]:
+    # oginstagram's title is "Name (@handle)" to the Discord User-Agent. It works when instagram.com doesn't answer
+    try:
+        async with aiohttp.ClientSession(headers={"User-Agent": DISCORD_USER_AGENT}, timeout=aiohttp.ClientTimeout(total=15)) as session:
+            async with session.get(f"https://www.oginstagram.com{urlparse(url).path}") as resp:
+                soup = BeautifulSoup(await resp.text(), "html.parser")
+    except Exception as err:
+        print(f"Could not read names from oginstagram: {err!r}")
+        return None, None
+    tag = soup.find("meta", property="og:title")
+    title = tag.get("content") if tag else None
+    if not title:
+        return None, None
+    return title.split(" (@")[0].strip() or None, None
+
+async def social_title(url: str) -> tuple[str | None, str | None]:
+    # Reads the author and title from the post's page: TikTok's nickname and description, or Instagram's name and caption
+    expanded = await expand_short_url(url)
+    clean_url, _ = clean_social_url(expanded)
+    host = urlparse(clean_url).netloc.lower().replace("www.", "")
+    site = REVERSE_PROXY_MAP.get(host, host)
+    if site in ("facebook.com", "deviantart.com", "pixiv.net", "tumblr.com", "bsky.app", "truthsocial.com", "pinterest.com"):
+        return await embed_names(clean_url, site)
+    if site == "youtube.com":
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+                async with session.get(f"https://www.youtube.com/oembed?url={quote(clean_url, safe='')}&format=json") as resp:
+                    data = await resp.json(content_type=None)
+            author, title = data.get("author_name"), data.get("title")
+            if author and title and title.startswith(f"{author} - "):
+                title = title[len(author) + 3:]  # many titles repeat the channel name in front
+            return author, title
+        except Exception as err:
+            print(f"Could not read YouTube title: {err!r}")
+            return None, None
+    if site == "x.com":
+        screen_name, text, _ = await twitter_media(clean_url)
+        return screen_name, text
+    if site in ("reddit.com", "threads.com"):
+        info = await fetch_proxy_media(clean_url)
+        return (info["author"], info["title"]) if info else (None, None)
+    if site not in ("tiktok.com", "instagram.com"):
+        return None, None
+    try:
+        # Plain request with no custom headers, which returns the page's metadata
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+            async with session.get(clean_url) as resp:
+                page_html = await resp.text()
+    except Exception as err:
+        print(f"Could not read title from {clean_url}: {err!r}")
+        return await oginstagram_names(clean_url) if site == "instagram.com" else (None, None)
+    if site == "tiktok.com":
+        author = re.search(r'"author":\{[^}]*?"nickname":"((?:[^"\\]|\\.)*)"', page_html)
+        title = re.search(r'"desc":"((?:[^"\\]|\\.)*)"', page_html)
+        return (json.loads(f'"{author.group(1)}"') if author else None), (json.loads(f'"{title.group(1)}"') if title else None)
+    meta = BeautifulSoup(page_html, "html.parser").find("meta", property="og:title")
+    content = meta.get("content") if meta else None
+    if not content:
+        return await oginstagram_names(clean_url)
+    # "Stampy Cat on Instagram: caption"
+    author, _, caption = content.partition(" on Instagram")
+    if author.strip() in ("", "Instagram"):
+        author = (await oginstagram_names(clean_url))[0] or ""  # the generic "Instagram" title is a login page, not a name
+    caption = caption.split(": ", 1)[1].strip('"') if ": " in caption else None
+    return author.strip() or None, caption
+
+async def download_file(url: str, mbLimit: float = None, get_filename: bool = False, forced_format: str = None, page: int = None) -> io.BytesIO:
+    # Same as download_media, but names social downloads "author_-_title" when the post's page can be read
+    result = await download_media(url, mbLimit, get_filename, forced_format, page)
+    if not get_filename or not isinstance(result, tuple) or result[0] is None:
+        return result
+    buffer, name = result
+    author, title = await social_title(url)
+    extension = buffer_extension(buffer) or os.path.splitext(name or "")[1].lstrip(".") or "mp4"
+    return buffer, descriptive_name(author, title, extension) or f"{os.path.splitext(name or 'file')[0]}.{extension}"
+
+async def download_media(url: str, mbLimit: float = None, get_filename: bool = False, forced_format: str = None, page: int = None) -> io.BytesIO:
     def check(yep: str):
         return "".join(yep.split("/")[2].split("."))
 
@@ -879,17 +1493,136 @@ async def download_file(url: str, mbLimit: float = None, get_filename: bool = Fa
     }
 
     async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+        url = await expand_short_url(url)
         url = extract_real_url(url) or url
         url = reformat_youtube_url(url) or url
         redirect = extract_real_url(url) or reformat_youtube_url(url)
 
         #if "instagram.com" in check(url).lower()
 
+        path = None
+        proxy = environ.get("PROXY")
+
+        size_filter = (
+            f"bv[filesize_approx<{mbLimit}M]+ba / b[filesize_approx<{mbLimit}M] / best"
+            if mbLimit else
+            "bv[filesize_approx<1G]+ba / b[filesize_approx<1G] / best"
+        )
+        format_args = (
+            ["--recode-video", forced_format] if forced_format
+            else ["--merge-output-format", "mp4"]
+        )
+
+        def build_command(use_proxy: bool = False, use_cookies: bool = False, use_cookies_from_browser: bool = False) -> list:
+            target = redirect or url
+            # yt-dlp doesn't understand img_index, pick the carousel item with --playlist-items instead
+            # (twitter's /photo/N and /video/N are handled by yt-dlp itself)
+            insta_page = page is not None and "instagram.com" in target
+            if insta_page:
+                target = target.split("?")[0]
+            output_template = (
+                os.path.join(TEMP_FOLDER, path) if path
+                else os.path.join(TEMP_FOLDER, "%(title).60s.%(ext)s")
+            )
+            return [
+                YT_DLP,
+                *(["--proxy", proxy] if use_proxy else []),
+                "-f", size_filter,
+                "--ffmpeg-location", os.path.dirname(FFMPEG),
+                "--restrict-filenames",
+                "--print", "after_move:filepath",
+                "-o", output_template,
+                # "--cookies-from-browser", "chrome",
+                *(["--cookies-from-browser", "chrome"] if use_cookies_from_browser else []),
+                #"--cookies", os.path.join(DIRECTORY, "assets", "cookies.txt"),
+                *(["--cookies", os.path.join(DIRECTORY, "assets", "cookies.txt")] if use_cookies else []),
+                "--extractor-args", "youtube:player_client=default,web_embedded",
+                "--extractor-args", "generic:impersonate",
+                "--no-playlist", "--abort-on-error", "--no-check-certificate", "-k",
+                *(["--playlist-items", str(page)] if insta_page else []),
+                "-S", "res:2160,filesize",
+                *(["--js-runtimes", f"deno:{DENO_PATH}"] if not TESTING else []),
+                *format_args,
+                target,
+            ]
+
+        async def try_yt_dlp(repeats: int = 2):
+            yt_dlp_attempts = [
+                ("without cookies", lambda: build_command(use_cookies=False)),
+                ("with cookies",    lambda: build_command(use_cookies=True)),
+                *([("with browser cookies", lambda: build_command(use_cookies_from_browser=True))] if TESTING else []),  # Chrome is only installed on the PC
+                # ("with proxy",    lambda: build_command(use_proxy=not TESTING)),
+                # ("without proxy", lambda: build_command(use_proxy=False)),
+            ] * repeats
+
+            output_file_path = None
+            for label, make_command in yt_dlp_attempts:
+                command = make_command()
+                print(f"yt-dlp attempt {label}:")
+                print("COMMAND ->", " ".join(command))
+                stdout_str, stderr_str, returncode = await run_yt_dlp(command)
+                print("stdout:", stdout_str)
+                print("stderr:", stderr_str)
+
+                if returncode == 0 and os.path.exists(stdout_str):
+                    output_file_path = stdout_str
+                    break
+
+                print(f"yt-dlp failed {label} (rc={returncode}), trying next...")
+                log_download(f"yt-dlp failed {label} (rc={returncode}): {stderr_str.splitlines()[-1] if stderr_str else 'no stderr'}")
+
+            if output_file_path:
+                video_filename = os.path.basename(output_file_path)
+                print(f"Captured: {video_filename}")
+                with open(output_file_path, "rb") as f:
+                    buffer = io.BytesIO(f.read())
+                try:
+                    os.remove(output_file_path)
+                except Exception as e:
+                    print("Cleanup failed:", e)
+                return buffer, str(video_filename).replace(" ", "_")
+            return None
+
+        # Social sites (instagram, twitter, etc.): try yt-dlp before falling back to the embed proxies
+        host = urlparse(url).netloc.lower().replace("www.", "")
+        social = host in PROXY_MAP or host in REVERSE_PROXY_MAP or host in ("youtube.com", "youtu.be")
+        yt_dlp_tried = False
+        img_index = parse_qs(urlparse(url).query).get("img_index", [""])[0]
+        slide = page or (int(img_index) if img_index.isdigit() else 1)
+        instagram_first_slide = REVERSE_PROXY_MAP.get(host, host) == "instagram.com" and slide == 1
+        if (YTDLP_FIRST or host in ("youtube.com", "youtu.be") or instagram_first_slide) and social:
+            print("Social URL, attempting yt-dlp first...")
+            yt_dlp_tried = True
+            result = await try_yt_dlp(repeats=1)
+            if result:
+                return maybe_return(*result)
+        # Instagram/TikTok: the proxy URL is tried and downloaded below in place of the original link
+        proxied = None
+        if REVERSE_PROXY_MAP.get(host, host) == "instagram.com":
+            proxied = await (try_story_proxies(url) if "/stories/" in urlparse(url).path else try_instagramfix_images(url, page))
+        elif REVERSE_PROXY_MAP.get(host, host) == "tiktok.com":
+            proxied = await try_tiktok_proxies(url, page)
+        elif host in ("youtube.com", "youtu.be"):
+            proxied = youtube_media_url(url)
+        elif REVERSE_PROXY_MAP.get(host, host) in ("facebook.com", "deviantart.com", "pixiv.net", "tumblr.com", "bsky.app", "truthsocial.com", "pinterest.com"):
+            proxied = await try_embed_proxy(url, page)
+        elif REVERSE_PROXY_MAP.get(host, host) in ("reddit.com", "threads.com"):
+            proxied = await try_social_media(url, page)
+        if proxied:
+            redirect = redirect or url
+            url = proxied
+        if not proxied and not yt_dlp_tried and social:
+            print("Social URL, attempting yt-dlp before proxies...")
+            yt_dlp_tried = True
+            result = await try_yt_dlp(repeats=1)
+            if result:
+                return maybe_return(*result)
+
         methods = [i for i in Downloader.get_methods() if i in check(url).lower() or (redirect and i in check(redirect).lower())]
         method = len(methods) > 0 and getattr(Downloader, methods[0])
         print(methods, "METHOD", method)
 
-        if method:
+        if method and not proxied:
             buffer = await method(url)
             if isinstance(buffer, io.BytesIO):
                 return maybe_return(buffer, None)
@@ -900,7 +1633,6 @@ async def download_file(url: str, mbLimit: float = None, get_filename: bool = Fa
         extracheck = any(site in url for site in ["fandom.com", "roblox.com", "tenor"])
 
         # --- Direct HTTP download with retries ---
-        path = None
         for attempt in range(3):
             try:
                 async with session.get(url, allow_redirects=True) as resp:
@@ -929,6 +1661,7 @@ async def download_file(url: str, mbLimit: float = None, get_filename: bool = Fa
                         bytes_read = 0
                         async for chunk in resp.content.iter_chunked(1024 * 1024):
                             bytes_read += len(chunk)
+                            await report_progress(bytes_read)
                             if bytes_read > MAX_FILE_SIZE or (mbLimit and bytes_read > mbLimit * 1000 * 1000):
                                 print("Image exceeded size limit mid-stream, aborting.")
                                 return maybe_return_none()
@@ -961,6 +1694,7 @@ async def download_file(url: str, mbLimit: float = None, get_filename: bool = Fa
                         bytes_read = 0
                         async for chunk in resp.content.iter_chunked(1024 * 1024):
                             bytes_read += len(chunk)
+                            await report_progress(bytes_read)
                             if bytes_read > MAX_FILE_SIZE or (mbLimit and bytes_read > mbLimit * 1000 * 1000):
                                 print("File exceeded size limit mid-stream, aborting.")
                                 return maybe_return_none()
@@ -979,75 +1713,12 @@ async def download_file(url: str, mbLimit: float = None, get_filename: bool = Fa
                 else:
                     print("All HTTP attempts failed, falling through to yt-dlp...")
 
-        # --- yt-dlp with proxy -> no-proxy fallback ---
-        print("Attempting yt-dlp...")
-        proxy = environ.get("PROXY")
-
-        size_filter = (
-            f"bv[filesize_approx<{mbLimit}M]+ba / b[filesize_approx<{mbLimit}M] / best"
-            if mbLimit else
-            "bv[filesize_approx<1G]+ba / b[filesize_approx<1G] / best"
-        )
-        output_template = (
-            os.path.join(TEMP_FOLDER, path) if path
-            else os.path.join(TEMP_FOLDER, "%(title).60s.%(ext)s")
-        )
-        format_args = (
-            ["--recode-video", forced_format] if forced_format
-            else ["--merge-output-format", "mp4"]
-        )
-
-        def build_command(use_proxy: bool = False, use_cookies: bool = False) -> list:
-            return [
-                YT_DLP,
-                *(["--proxy", proxy] if use_proxy else []),
-                "-f", size_filter,
-                "--ffmpeg-location", os.path.dirname(FFMPEG),
-                "--restrict-filenames",
-                "--print", "after_move:filepath",
-                "-o", output_template,
-                # "--cookies-from-browser", "chrome",
-                #"--cookies", os.path.join(DIRECTORY, "assets", "cookies.txt"),
-                *(["--cookies", os.path.join(DIRECTORY, "assets", "cookies.txt")] if use_cookies else []),
-                "--extractor-args", "youtube:player_client=default,web_embedded",
-                "--no-playlist", "--abort-on-error", "--no-check-certificate", "-k",
-                "-S", "res:2160,filesize",
-                *(["--js-runtimes", f"deno:{DENO_PATH}"] if not TESTING else []),
-                *format_args,
-                redirect or url,
-            ]
-
-        yt_dlp_attempts = [
-            ("without cookies", build_command(use_cookies=False)),
-            ("with cookies",    build_command(use_cookies=True)),
-            # ("with proxy",    build_command(use_proxy=not TESTING)),
-            # ("without proxy", build_command(use_proxy=False)),
-        ] * 2
-
-        output_file_path = None
-        for label, command in yt_dlp_attempts:
-            print(f"yt-dlp attempt {label}:")
-            print("COMMAND ->", " ".join(command))
-            stdout_str, stderr_str, returncode = await run_yt_dlp(command)
-            print("stdout:", stdout_str)
-            print("stderr:", stderr_str)
-
-            if returncode == 0 and os.path.exists(stdout_str):
-                output_file_path = stdout_str
-                break
-
-            print(f"yt-dlp failed {label} (rc={returncode}), trying next...")
-
-        if output_file_path:
-            video_filename = os.path.basename(output_file_path)
-            print(f"Captured: {video_filename}")
-            with open(output_file_path, "rb") as f:
-                buffer = io.BytesIO(f.read())
-            try:
-                os.remove(output_file_path)
-            except Exception as e:
-                print("Cleanup failed:", e)
-            return maybe_return(buffer, str(video_filename).replace(" ", "_"))
+        # --- yt-dlp (skipped if it already failed before the proxies) ---
+        if not yt_dlp_tried:
+            print("Attempting yt-dlp...")
+            result = await try_yt_dlp()
+            if result:
+                return maybe_return(*result)
 
         # --- Final fallback: embed scraping (Instagram, Reddit, etc.) ---
         if extracheck or (mimetype and "text/html" in mimetype):
@@ -1194,6 +1865,7 @@ async def get_data(user: discord.User):
 
 
 async def CMD_error(interaction: discord.Interaction, error: Exception = None, extra: str = None):
+    import traceback
     content = f"Command error```yaml\n{error or traceback.format_exc()}\n```"
     if extra:
         content = f"{content}\n\n{extra}"
@@ -1370,15 +2042,50 @@ async def CMD_save(interaction: discord.Interaction, file: discord.Attachment = 
         await CMD_error(interaction=interaction, error=error, extra=source_url and f"URL: <{source_url}>")
 '''
 
+SAVE_QUEUE_LIMIT = 30  # saves waiting or running per user
+SAVE_CONCURRENT = 3  # saves running at once per user
+save_pending = collections.Counter()
+save_running = {}
+
+@asynccontextmanager
+async def save_slot(interaction: discord.Interaction):
+    # Admins and whitelisted users skip the limit. Everyone else gets 3 running saves and up to 30 waiting or running
+    user = interaction.user
+    user_info = await get_data(user)
+    if admin_check(user) or user_info.data.get("whitelisted"):
+        yield True
+        return
+    if save_pending[user.id] >= SAVE_QUEUE_LIMIT:
+        await interaction.edit_original_response(content=f"You already have {SAVE_QUEUE_LIMIT} saves queued, wait for some to finish")
+        yield False
+        return
+    save_pending[user.id] += 1
+    try:
+        semaphore = save_running.setdefault(user.id, asyncio.Semaphore(SAVE_CONCURRENT))
+        if semaphore.locked():
+            await interaction.edit_original_response(content="-# Waiting in your queue...")
+        async with semaphore:
+            yield True
+    finally:
+        save_pending[user.id] -= 1
+
 @tree.command(name="save", description="Download and upload most files to the cloud (1GB limit)")
 @app_commands.allowed_installs(users=True, guilds=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-async def CMD_save(interaction: discord.Interaction, file: discord.Attachment = None, url: str = None, file_name: str = None, short_url: bool = False):
-    original_response = await interaction.response.defer(thinking=True)
+@app_commands.choices(mode=[app_commands.Choice(name="Photo", value="photo"), app_commands.Choice(name="Video", value="video")])
+async def CMD_save(interaction: discord.Interaction, file: discord.Attachment = None, url: str = None, file_name: str = None, page: app_commands.Range[int, 0, 20] = None, mode: str = None):
+    await interaction.response.defer(thinking=True)
+    async with save_slot(interaction) as allowed:
+        if allowed:
+            await save_media(interaction, file=file, url=url, file_name=file_name, page=page, mode=mode)
+
+async def save_media(interaction: discord.Interaction, file: discord.Attachment = None, url: str = None, file_name: str = None, page: app_commands.Range[int, 0, 20] = None, mode: str = None):
+    original_response = await interaction.original_response()
 
     file_format = None
     start_time = time.time()
     source_url = None
+    download_log.set([])
     try:
         print("BEFORE | URL:", url, "File:", file)
         if file is None and url is None:
@@ -1400,6 +2107,15 @@ async def CMD_save(interaction: discord.Interaction, file: discord.Attachment = 
                 raise Errors.FileNotFound
         if file is not None and url is None:
             url = file.url
+
+        # Clean instagram/twitter links (proxy domains -> original, strip params) and pick the slide
+        # via img_index or /photo/N. If page is None, an index already in the link is kept
+        if isinstance(url, str):
+            url = await expand_short_url(url)
+            url, page = await resolve_media_url(url, page, mode)
+        elif isinstance(url, list):
+            url = [clean_social_url(i)[0] for i in url]
+
         if url is not None:
             if isinstance(url, list):
                 for lol_url in url:
@@ -1411,7 +2127,7 @@ async def CMD_save(interaction: discord.Interaction, file: discord.Attachment = 
                     except Exception:
                         pass
             else:
-                file, filename = await download_file(url, get_filename=True)
+                file, filename = await download_file(url, get_filename=True, page=page)
         source_url = url
         download_time = time.time() - start_time
         print("AFTER | URL:", url, "File:", file)
@@ -1426,11 +2142,11 @@ async def CMD_save(interaction: discord.Interaction, file: discord.Attachment = 
             user.storage = int(user.storage or 0) + nbytes
             db_session.add(user)
             await db_session.commit()
-            
+
         file_size, unit = display_bytes(nbytes)
         eta = estimate_eta(nbytes)
         content = f"-# {file_size} {unit} downloaded <t:{int(time.time())}:R>\n-# Expected completion: <t:{math.ceil(time.time() + eta)}:R>"
-        await interaction.followup.send(content)
+        await interaction.edit_original_response(content=content)
         mimetype = buffer_to_mimetype(file)
         if file_format is None:
             file_format = guess_format(mimetype)
@@ -1442,28 +2158,34 @@ async def CMD_save(interaction: discord.Interaction, file: discord.Attachment = 
         if file_name:
             file_name = file_name[:250]
         start_time = time.time()
-        url = await upload_file(file, file_format or guess_format(mimetype), file_name=file_name, interaction=interaction, text=content, short_url=short_url)
+        url = await upload_file(file, file_format or guess_format(mimetype), file_name=file_name, interaction=interaction, text=content)
         if url is None:
             raise Errors.FileLarge
         upload_time = time.time() - start_time
         try:
-            content=f"""-# **{file_size} {unit}｜↓ {round(download_time, 2)}s｜↑ {round(upload_time, 2)}s｜[Source](<{source_url}>) **\n**{url} **"""
+            content = f"""-# **{file_size} {unit}｜↓ {round(download_time, 2)}s｜↑ {round(upload_time, 2)}s｜[Source](<{source_url}>) **\n**{url} **"""
             await interaction.edit_original_response(content=content)
             if interaction.channel.type not in (discord.ChannelType.private, discord.ChannelType.group):
                 for i in range(5):
                     await asyncio.sleep(10)
-                    message = await interaction.channel.fetch_message(original_response.message_id)
+                    message = await interaction.channel.fetch_message(original_response.id)
                     if len(message.embeds) == 0:
                         await interaction.edit_original_response(content=f"""{content}{" " * (i + 1)}""")
                     else:
                         break
+        except discord.NotFound:
+            pass  # the message was deleted after it finished, so there's nothing left to update
         except Exception:
             import traceback
             print(traceback.format_exc())
-            await interaction.user.send(content=url)
+            print(f"Could not update the message, link: {url}")
     except Exception as error:
         import traceback
-        await CMD_error(interaction=interaction, error=error, extra=source_url and f"URL: <{source_url}>")
+        logs = "\n".join(download_log.get() or [])[-1200:]
+        extra = source_url and f"URL: <{source_url}>"
+        if logs:
+            extra = f"{extra or ''}\n```\n{logs}\n```"
+        await CMD_error(interaction=interaction, error=error, extra=extra)
         
 """
 @tree.command(name="container", description="Make a cool container")
@@ -1482,8 +2204,32 @@ async def CMD_container(interaction: discord.Interaction, file: discord.Attachme
 async def CMD_container(interaction: discord.Interaction):
     await interaction.response.defer(thinking=True)
     await interaction.followup.send(":ghost:")
-    await asyncio.sleep(5)
+    await asyncio.sleep(1)
     await interaction.delete_original_response()
+
+# https://discord.com/channels/@me/1511509567287201945/roll-dice/10d6
+@tree.command(name="roll_dice", description="Prompt dice roll for the channel you are in")
+@app_commands.describe(dice="How many dice to roll (default: 10 | range: 1-10)")
+@app_commands.describe(sides="How many sides the cide should have (default: 6)")
+@app_commands.describe(message="Custom message")
+@app_commands.choices(sides=[
+    app_commands.Choice(name="4", value=4),
+    app_commands.Choice(name="6 (default)", value=6),
+    app_commands.Choice(name="8", value=8),
+    app_commands.Choice(name="10", value=10),
+    app_commands.Choice(name="12", value=12),
+    app_commands.Choice(name="20", value=20),
+])
+@app_commands.allowed_installs(users=True, guilds=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+async def CMD_dice(interaction: discord.Interaction, dice: app_commands.Range[int, 1, 10] = None, sides: app_commands.Choice[int] = None, message: str = None, ephemeral: bool = True):
+    await interaction.response.defer(thinking=True, ephemeral=ephemeral)
+
+    link = f"{interaction.channel.jump_url}/roll-dice/{dice or 10}d{sides is not None and sides.value or 6}"
+    if message:
+        await interaction.followup.send(f"[`{message.strip()}`]({link})")
+    else:
+        await interaction.followup.send(link)
 
 @tree.command(name="revive", description="message in all threads")
 @app_commands.allowed_installs(guilds=True)
@@ -1494,6 +2240,16 @@ async def CMD_container(interaction: discord.Interaction):
     if not interaction.user.guild_permissions.administrator:
         await interaction.followup.send("u dont got perms bru")
         return
+
+    # 5 min cooldown per server, bot admins and whitelisted users skip it
+    user_info = await get_data(interaction.user)
+    if not (admin_check(interaction.user) or user_info.data.get("whitelisted")):
+        key = f"revive-{interaction.guild.id}"
+        cooldown = cooldowns.get(key)
+        if cooldown:
+            await interaction.followup.send(f"revive is on cooldown, try again <t:{math.ceil(cooldown)}:R>")
+            return
+        asyncio.create_task(set_cooldown(key, 300))
 
     for thread in interaction.guild.threads:
         message = await thread.send(content="HI")
@@ -1759,47 +2515,275 @@ async def CMD_availability(interaction: discord.Interaction, name: str):
             await CMD_error(interaction=interaction, error=error)
 
 PROXY_MAP = {
-    "instagram.com": ["instagramfix.com", "kirkstagram.com", "kkinstagram.com", "eeinstagram.com"],
+    "instagram.com": ["instagramfix.com", "toinstagram.com", "vxinstagram.com", "zzinstagram.com", "g.oginstagram.com", "kirkstagram.com", "kkinstagram.com", "eeinstagram.com"],
     "x.com": ["fixupx.com", "fxtwitter.com", "vxtwitter.com", "fixvx.com", "twitter.com", "hitlerx.com"],
-    "tiktok.com": ["tiktokfix.com", "vxtiktok.com", "fixtiktok.com", "tiktokfixer.com"],
+    "tiktok.com": ["tiktokfix.com", "vxtiktok.com", "fixtiktok.com", "tiktokfixer.com", "kktiktok.com"],
+    "threads.com": ["vxthreads.com"],
+    "reddit.com": ["vxreddit.com"],
+    "facebook.com": ["facebed.com"],
+    "youtube.com": ["iv.igerman.cc", "koutube.com", "koutu.be"],
+    "deviantart.com": ["fixdeviantart.com"],
+    "pixiv.net": ["phixiv.net"],
+    "tumblr.com": ["tpmblr.com"],
+    "pinterest.com": ["pinterestez.com"],
+    "bsky.app": ["bskye.app", "fxbsky.app", "bskx.app"],
+    "truthsocial.com": ["fxtruthsocial.com"],
 }
-
-TRACKING_PARAMS = {"igsh", "igsi", "si", "utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term", "fbclid", "gclid", "t", "s", "stkn"}
 
 REVERSE_PROXY_MAP = {proxy: original for original, proxies in PROXY_MAP.items() for proxy in proxies}
 
-def get_proxy_url(url: str, return_both: bool = False, refresh: bool = False):
+TRACKING_PARAMS = {'igsh', 'igsi', 'si', 'utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'utm_term', 'fbclid', 'gclid', 't', 's', 'stkn'}
+
+KEEP_PARAMS = {
+    "instagram.com": {"img_index"},
+    "youtube.com": {"v", "t"},
+    "facebook.com": {"fbid"},
+    "x.com": set(),
+    "tiktok.com": set()
+}
+
+def get_proxy_url(url: str, return_both: bool = False, refresh: bool = False, page: int = None):
     parsed = urlparse(url if url.startswith("http") else f"https://{url}")
     domain = parsed.netloc.replace("www.", "")
-    
+
     if domain in PROXY_MAP:
         original = domain
     elif domain in REVERSE_PROXY_MAP:
         original = REVERSE_PROXY_MAP[domain]
     else:
         raise ValueError("Unknown service")
-    
+
     query_params = parse_qs(parsed.query, keep_blank_values=True)
-    filtered_params = {k: v for k, v in query_params.items() if k not in TRACKING_PARAMS}
+    filtered_params = {k: v for k, v in query_params.items() if k in KEEP_PARAMS.get(original, set()) and k not in TRACKING_PARAMS}
+    if original == "youtube.com":
+        filtered_params = {k: v for k, v in query_params.items() if k in KEEP_PARAMS["youtube.com"]}
+    if page is not None and original == "instagram.com":
+        filtered_params["img_index"] = [str(page)]
     new_query = urlencode(filtered_params, doseq=True)
     path = parsed.path + ("?" + new_query if new_query else "")
-    
-    original_url = f"https://{original}{path}"
+
+    original_url = f"https://{'' if original in ('x.com', 'bsky.app', 'truthsocial.com') else 'www.'}{original}{path}"
     primary_proxy = PROXY_MAP[original][0]
     proxy_url = f"https://{primary_proxy}{path}"
+    if original == "youtube.com":
+        proxy_url = original_url  # no embed proxy for YouTube, so /fix returns the clean link
+    if original == "tumblr.com":
+        proxy_url = original_url + "?source=share"  # the closest Tumblr gets to an embed fix
     if refresh:
         separator = "&" if "?" in path else "?"
         proxy_url += f"{separator}lol={int(time.time())}"
-    
+
     return (original_url, proxy_url) if return_both else proxy_url
+
+MODE_KIND = {"photo": "photo", "video": "video"}
+
+async def twitter_media(url: str) -> tuple:
+    # Returns (screen name, tweet text, media list) from fxtwitter's api
+    match = re.search(r"/([^/]+)/status/(\d+)", urlparse(url).path)
+    if not match:
+        return None, None, []
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+            async with session.get(f"https://api.fxtwitter.com/{match.group(1)}/status/{match.group(2)}") as resp:
+                data = await resp.json(content_type=None)
+    except Exception as err:
+        print(f"twitter api failed: {err!r}")
+        return None, None, []
+    tweet = data.get("tweet") or {}
+    media = (tweet.get("media") or {}).get("all") or []
+    return (tweet.get("author") or {}).get("screen_name"), tweet.get("text"), media
+
+def media_kind(item: dict) -> str:
+    return "video" if item.get("type") in ("video", "gif") else "photo"
+
+async def twitter_media_index(url: str, kind: str | None) -> int | None:
+    # First item of the wanted kind, or the first item of any kind when there isn't one
+    _, _, media = await twitter_media(url)
+    if not media:
+        return None
+    for index, item in enumerate(media, 1):
+        if kind and media_kind(item) == kind:
+            return index
+    return 1
+
+async def resolve_media_url(url: str, page: int | None, mode: str) -> tuple:
+    # page 0 means no index. On Twitter, mode picks photo or video and falls back to the other kind when the post doesn't have it
+    page = page or None
+    kind = MODE_KIND.get(mode)
+    url, page = clean_social_url(url, page, kind)
+    if kind and page is None and "x.com" in url:
+        page = await twitter_media_index(url, kind)
+        url, page = clean_social_url(url, page, kind)
+    return await verify_twitter_url(url), page
+
+def pick_media_index(page: int = None, video: int = None) -> tuple[int, str]:
+    """Merges the page/video command params into (index, kind). video wins over page"""
+    if video is not None:
+        return video, "video"
+    return page, None
+
+EMBEDS_NOW_RE = re.compile(r"^(?:https?://)?embeds\.now/(?:https?://)?((?:www\.|m\.)?(?:instagram|tiktok)\.com)(/\S*)?$")
+
+SHORT_LINK_HOSTS = ("vm.tiktok.com", "vt.tiktok.com", "pin.it")
+
+async def expand_short_url(url: str) -> str:
+    # Follows short links such as vm.tiktok.com/xyz to the full post URL. A bare tiktok.com/xyz is treated as a short link too
+    parsed = urlparse(url if url.startswith("http") else f"https://{url}")
+    host = parsed.netloc.lower()
+    if host.endswith("vxthreads.com") and parsed.path.startswith("/share/"):
+        pass  # vxthreads share links redirect to the original Threads post
+    elif host.endswith("tiktok.com") and re.fullmatch(r"/[A-Za-z0-9]+/?", parsed.path):
+        url = f"https://vm.tiktok.com{parsed.path}"  # every TikTok short code resolves to the original post through vm
+    elif host not in SHORT_LINK_HOSTS:
+        return url
+    try:
+        async with aiohttp.ClientSession(headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"}, timeout=aiohttp.ClientTimeout(total=30)) as session:
+            async with session.get(url, allow_redirects=True) as resp:
+                return str(resp.url)
+    except Exception as err:
+        print(f"Could not expand short link {url}: {err!r}")
+        return url
+
+SERVICE_KEYWORDS = {
+    "instagram": "instagram.com", "tiktok": "tiktok.com", "twitter": "x.com", "reddit": "reddit.com",
+    "threads": "threads.com", "facebook": "facebook.com", "youtube": "youtube.com", "spotify": "open.spotify.com",
+    "pinterest": "pinterest.com",
+}
+
+GENERIC_TRACKING = {"fbclid", "gclid", "yclid", "mc_cid", "mc_eid", "si", "igsh", "igshid", "ref", "ref_src"}
+
+def strip_tracking(url: str) -> str:
+    # Removes common tracking params (utm_*, fbclid, ...) and keeps everything else
+    parsed = urlparse(url if url.startswith("http") else f"https://{url}")
+    kept = [(key, value) for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+            if key not in GENERIC_TRACKING and not key.startswith("utm_")]
+    return parsed._replace(query=urlencode(kept)).geturl()
+
+def clean_social_url(url: str, page: int = None, kind: str = None) -> tuple[str, int]:
+    """Turns instagram/twitter links (including proxy domains) into a clean original link with no params.
+    The slide index is read from img_index or /photo/N when page is None, otherwise page replaces it.
+    kind ("photo"/"video") forces twitter's /photo/N or /video/N, instagram only has img_index."""
+    embed = EMBEDS_NOW_RE.match(url)
+    if embed:
+        url = f"https://{embed.group(1)}{embed.group(2) or ''}"
+    parsed = urlparse(url if url.startswith("http") else f"https://{url}")
+    domain = parsed.netloc.lower()
+    for prefix in ("www.", "m.", "mobile."):
+        domain = domain.removeprefix(prefix)
+    if domain.endswith("tiktok.com"):
+        domain = "tiktok.com"  # vm.tiktok.com, vt.tiktok.com and any other TikTok subdomain
+    domain = REVERSE_PROXY_MAP.get(domain, domain)
+    if domain not in PROXY_MAP and domain != "youtu.be":
+        for keyword, canonical in SERVICE_KEYWORDS.items():
+            if keyword in domain:
+                parsed = parsed._replace(netloc=canonical)
+                url = parsed.geturl()
+                domain = canonical
+                break
+
+    if domain == "instagram.com":
+        story = re.search(r"/stories/([\w.]+)/(\d+)", parsed.path)
+        if story:
+            return f"https://www.instagram.com/stories/{story.group(1)}/{story.group(2)}/", page
+        match = re.search(r"/(p|reels?|tv)/([\w-]+)", parsed.path)
+        if not match:
+            return url, page
+        kind = "p" if match.group(1) == "p" else "reel"
+        if page is None:
+            index = parse_qs(parsed.query).get("img_index", [None])[0]
+            page = int(index) if index and index.isdigit() else None
+        return f"https://www.instagram.com/{kind}/{match.group(2)}/" + (f"?img_index={page}" if page else ""), page
+
+    if domain in ("youtube.com", "youtu.be"):
+        query = parse_qs(parsed.query)
+        if parsed.netloc.lower().replace("www.", "") in ("youtu.be", "koutu.be"):
+            video_id = parsed.path.strip("/")
+        elif parsed.path.startswith(("/shorts/", "/live/")):
+            video_id = parsed.path.split("/")[2]
+        else:
+            video_id = (query.get("v") or [None])[0]
+        if not video_id:
+            return url, page
+        start = (query.get("t") or [None])[0]
+        return f"https://www.youtube.com/watch?v={video_id}" + (f"&t={start}" if start else ""), page
+
+    if domain == "pinterest.com":
+        match = re.search(r"/pin/(\d+)", parsed.path)
+        if not match:
+            return url, page
+        return f"https://www.pinterest.com/pin/{match.group(1)}/", page
+
+    if domain == "facebook.com":
+        if parsed.path.startswith("/photo"):
+            keep = {key: values[0] for key, values in parse_qs(parsed.query).items() if key == "fbid"}
+            return f"https://www.facebook.com/photo/?{urlencode(keep)}", page
+        return f"https://www.facebook.com{parsed.path}", page
+
+    if domain == "threads.com":
+        match = re.search(r"/@([\w.-]+)/post/([\w-]+)", parsed.path)
+        if not match:
+            return url, page
+        return f"https://www.threads.com/@{match.group(1)}/post/{match.group(2)}", page
+
+    if domain == "tiktok.com":
+        match = re.search(r"/@([\w.-]+)/(video|photo)/(\d+)", parsed.path)
+        if not match:
+            return url, page
+        user, media_kind, post_id = match.groups()
+        return f"https://www.tiktok.com/@{user}/{media_kind}/{post_id}", page
+
+    if domain == "x.com":
+        match = re.search(r"/([^/]+)/status/(\d+)(?:/(photo|video)/(\d+))?", parsed.path)
+        if not match:
+            return url, page
+        user, status_id, media_kind, index = match.groups()
+        if page is None and index:
+            page = int(index)
+        return f"https://x.com/{user}/status/{status_id}" + (f"/{kind or media_kind or 'photo'}/{page}" if page else ""), page
+
+    return strip_tracking(url), page
+
+async def verify_twitter_url(url: str) -> str:
+    """Checks a cleaned x.com link's /photo/N or /video/N against the tweet's actual media (via fxtwitter's api).
+    Swaps photo <-> video if the item at that index is the other kind, and drops the index if it doesn't exist."""
+    match = re.match(r"https://x\.com/([^/]+)/status/(\d+)/(photo|video)/(\d+)$", url)
+    if not match:
+        return url
+    user, status_id, kind, index = match.groups()
+    index = int(index)
+    base = f"https://x.com/{user}/status/{status_id}"
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+            async with session.get(f"https://api.fxtwitter.com/{user}/status/{status_id}") as resp:
+                data = await resp.json(content_type=None)
+        media = ((data.get("tweet") or {}).get("media") or {}).get("all") or []
+    except Exception as e:
+        print("twitter media check failed, keeping url:", e)
+        return url
+
+    if not 1 <= index <= len(media):
+        print(f"twitter index {index} out of range ({len(media)} media), dropping /{kind}/")
+        return base
+    actual = "video" if media[index - 1].get("type") in ("video", "gif") else "photo"
+    if actual != kind:
+        print(f"twitter item {index} is a {actual}, not a {kind}")
+    return f"{base}/{actual}/{index}"
 
 @tree.command(name="fix", description="Finds an embed proxy for a social media URL with tracking params stripped")
 @app_commands.allowed_installs(users=True, guilds=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-async def CMD_proxy(interaction: discord.Interaction, url: str, both: bool = False, hide: bool = False):
+@app_commands.choices(mode=[app_commands.Choice(name="Photo", value="photo"), app_commands.Choice(name="Video", value="video")])
+@app_commands.describe(page="Item number, 0 for none", raw="Link straight to the file when a proxy has one")
+async def CMD_proxy(interaction: discord.Interaction, url: str, hide: bool = False, page: app_commands.Range[int, 0, 20] = None, mode: str = None, raw: bool = False):
     await interaction.response.defer(thinking=True, ephemeral=hide)
     async with aiohttp.ClientSession() as session:
         try:
+            if raw:
+                raw_link = await raw_fix_link(url, page or None)
+                if raw_link:
+                    await interaction.followup.send(raw_link)
+                    return
+            url, page = await resolve_media_url(url, page, mode)
             original_url, proxy_url = get_proxy_url(url, return_both=True)
             async with session.get(proxy_url) as response:
                 html = await response.text()
@@ -1814,12 +2798,12 @@ async def CMD_proxy(interaction: discord.Interaction, url: str, both: bool = Fal
                         if image_url and 'tweet_video_thumb' in image_url:
                             proxy_url = proxy_url.replace("https://fixupx.com/", "https://fixvx.com/")
 
-            output = both and f"Original: <{original_url}>\nProxied: {proxy_url}" or proxy_url
+            output = proxy_url
             print(original_url, proxy_url)
             await interaction.followup.send(output)
             
-        except ValueError as e:
-            await interaction.followup.send(str(e))
+        except ValueError:
+            await interaction.followup.send(f"{url}\n-# There is no known support for this URL" if valid_url(url) else "Not a URL")
         except Exception as error:
             import traceback
             print(traceback.format_exc())
@@ -1828,10 +2812,13 @@ async def CMD_proxy(interaction: discord.Interaction, url: str, both: bool = Fal
 @tree.command(name="unfix", description="Finds the original social media URL with tracking params stripped")
 @app_commands.allowed_installs(users=True, guilds=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-async def CMD_proxy2(interaction: discord.Interaction, url: str, both: bool = False, hide: bool = False):
+@app_commands.choices(mode=[app_commands.Choice(name="Photo", value="photo"), app_commands.Choice(name="Video", value="video")])
+@app_commands.describe(page="Item number, 0 for none")
+async def CMD_proxy2(interaction: discord.Interaction, url: str, hide: bool = False, page: app_commands.Range[int, 0, 20] = None, mode: str = None):
     await interaction.response.defer(thinking=True, ephemeral=hide)
     async with aiohttp.ClientSession() as session:
         try:
+            url, page = await resolve_media_url(url, page, mode)
             original_url, proxy_url = get_proxy_url(url, return_both=True)
             async with session.get(proxy_url) as response:
                 html = await response.text()
@@ -1846,17 +2833,35 @@ async def CMD_proxy2(interaction: discord.Interaction, url: str, both: bool = Fa
                         if image_url and 'tweet_video_thumb' in image_url:
                             proxy_url = proxy_url.replace("https://fixupx.com/", "https://fixvx.com/")
 
-            output = both and f"Original: <{original_url}>\nProxied: {proxy_url}" or original_url
+            output = original_url
             print(original_url, proxy_url)
             await interaction.followup.send(output)
             
-        except ValueError as e:
-            await interaction.followup.send(str(e))
+        except ValueError:
+            await interaction.followup.send(f"{url}\n-# There is no known support for this URL" if valid_url(url) else "Not a URL")
         except Exception as error:
             import traceback
             print(traceback.format_exc())
             await CMD_error(interaction=interaction, error=error)
             
+@tree.command(name="proxy_test", description="Returns Discord's proxy URL for a link")
+@app_commands.allowed_installs(users=True, guilds=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+async def CMD_proxy_test(interaction: discord.Interaction, url: str):
+    await interaction.response.defer(thinking=True)
+    try:
+        proxy, source = await get_embed_proxy_url(url), "discord embed"
+        if not proxy:
+            result = await Downloader.instagram(url)
+            if isinstance(result, str) and result != url:
+                proxy, source = result, "insta_proxy"
+            elif isinstance(result, io.BytesIO):
+                await interaction.followup.send(content="insta_proxy found a file but it has no URL to return")
+                return
+        await interaction.followup.send(content=f"{proxy}\n(found via {source})" if proxy else "No proxy found")
+    except Exception as error:
+        await CMD_error(interaction=interaction, error=error)
+
 @tree.command(name="favicon", description="Fetch favicon from (almost) any website")
 @app_commands.allowed_installs(users=True, guilds=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
@@ -1904,8 +2909,8 @@ async def CMD_gif(interaction: discord.Interaction, file: discord.Attachment = N
                 raise Errors.FileNotFound
         if file is not None:
             url = file.url
-        file = await download_file(url, mbLimit=8)
-        upload_file = discord.File(file, filename="lol.gif")
+        file = await download_file(url, mbLimit=10)
+        upload_file = discord.File(file, filename="DISUKO.gif")
         view = Container(files=upload_file)
         await interaction.followup.send(view=view, file=upload_file)
     except Exception as error:
@@ -1927,76 +2932,79 @@ if TESTING:
                 print(embed, embed.image.url, embed.thumbnail.url, embed.video.url, embed.provider.url)
     # https://kirkstagram.com/reel/Ddc4yMasAu2/
 
-@tree.command(name="download", description="Download files (/save is also better)")
-@app_commands.allowed_installs(users=True, guilds=True)
-@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-async def CMD_download(interaction: discord.Interaction, file: discord.Attachment = None, url: str = None, file_name: str = None, file_format: str = None):
-    await interaction.response.defer(thinking=True)
-    start_time = time.time()
-    try:
-        if file is None and url is None:
-            try:
-                urls = []
-                channel = interaction.channel
-                history = channel.history(limit=20)
-                async for i in history:
-                    attachments = [attachment.url for attachment in i.attachments]
-                    images = [embed.image and embed.image.url for embed in i.embeds]
-                    thumbnails = [embed.thumbnail and embed.thumbnail.url for embed in i.embeds]
-                    links = re.findall(r"(https?://[^\s,!?]+|www\.[^\s,!?]+|ftp://[^\s,!?]+)", i.content)
-                    urls.extend([url for url in attachments + images + thumbnails + links if valid_url(url)])
-                    if len(urls) > 0:
-                        break
-                url = urls[0]
-            except Exception:
-                raise Errors.FileNotFound
-        if file is not None:
-            url = file.url
-        file, filename = await download_file(url, mbLimit=8, get_filename=True)
-        download_time = time.time() - start_time
-
-        if not file:
-            await interaction.followup.send(content="file too big or failed to download, try /save instead :D")
-            return
-            
-        mimetype = buffer_to_mimetype(file)
-        if file_format is None:
-            file_format = guess_format(mimetype)
-            if file_format is None:
-                file_format = os.path.basename(urlparse(url).path).split(".")[-1]
-            
-        if not filename:
-            file_name = unquote(urlparse(url).path.split("/")[-1])
-        file_name = file_name or filename
-        if file_name:
-            file_name = file_name[:250]
-        else:
-            file_name = f"untitled.{file_format}"
-        
-        if not Path(file_name).suffix:
-            file_name = f"{file_name}.{file_format}"
-        print("filename:", file_name, "format:", file_format)
-        
-        upload_file = discord.File(file, filename=file_name)
-
-        nbytes = file.getbuffer().nbytes
-        file_size, unit = display_bytes(nbytes)
-
-        #path = Path(file_name.replace("_", " ")).stem
-        view = Container(title=file_name.replace("_", " "), files=upload_file)
-        container = view.container
-        container.add_item(ui.Separator())
-        container.add_item(ui.TextDisplay(f"""{file_size} {unit} ｜ {mimetype} ｜ Download: {round(download_time, 2)}s"""))
-        container.add_item(ui.Separator())
-        container.add_item(ui.TextDisplay("Use /save for better quality. Files over 500MB may fail."))
-        
-        await interaction.followup.send(view=view, file=upload_file)
-        #await interaction.followup.send(content="Want better quality? Use /save for large files\n-# no limit but files larger than 500MB can fail", file=discord.File(file, filename=file_name), view=Container())
-    except Exception as error:
-        import traceback
-        print(traceback.format_exc())
-        await CMD_error(interaction=interaction, error=error)
-
+#@tree.command(name="download", description="Download files (/save is also better)")
+#@app_commands.allowed_installs(users=True, guilds=True)
+#@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+#async def CMD_download(interaction: discord.Interaction, file: discord.Attachment = None, url: str = None, file_name: str = None, file_format: str = None, page: app_commands.Range[int, 1, 20] = None, video: app_commands.Range[int, 1, 20] = None):
+#    await interaction.response.defer(thinking=True)
+#    start_time = time.time()
+#    try:
+#        if file is None and url is None:
+#            try:
+#                urls = []
+#                channel = interaction.channel
+#                history = channel.history(limit=20)
+#                async for i in history:
+#                    attachments = [attachment.url for attachment in i.attachments]
+#                    images = [embed.image and embed.image.url for embed in i.embeds]
+#                    thumbnails = [embed.thumbnail and embed.thumbnail.url for embed in i.embeds]
+#                    links = re.findall(r"(https?://[^\s,!?]+|www\.[^\s,!?]+|ftp://[^\s,!?]+)", i.content)
+#                    urls.extend([url for url in attachments + images + thumbnails + links if valid_url(url)])
+#                    if len(urls) > 0:
+#                        break
+#                url = urls[0]
+#            except Exception:
+#                raise Errors.FileNotFound
+#        if file is not None:
+#            url = file.url
+#        url = await expand_short_url(url)
+#        url, page = clean_social_url(url, *pick_media_index(page, video))
+#        url = await verify_twitter_url(url)
+#        file, filename = await download_file(url, mbLimit=8, get_filename=True, page=page)
+#        download_time = time.time() - start_time
+#
+#        if not file:
+#            await interaction.followup.send(content="file too big or failed to download, try /save instead :D")
+#            return
+#
+#        mimetype = buffer_to_mimetype(file)
+#        if file_format is None:
+#            file_format = guess_format(mimetype)
+#            if file_format is None:
+#                file_format = os.path.basename(urlparse(url).path).split(".")[-1]
+#
+#        if not filename:
+#            file_name = unquote(urlparse(url).path.split("/")[-1])
+#        file_name = file_name or filename
+#        if file_name:
+#            file_name = file_name[:250]
+#        else:
+#            file_name = f"untitled.{file_format}"
+#
+#        if not Path(file_name).suffix:
+#            file_name = f"{file_name}.{file_format}"
+#        print("filename:", file_name, "format:", file_format)
+#
+#        upload_file = discord.File(file, filename=file_name)
+#
+#        nbytes = file.getbuffer().nbytes
+#        file_size, unit = display_bytes(nbytes)
+#
+#        #path = Path(file_name.replace("_", " ")).stem
+#        view = Container(title=file_name.replace("_", " "), files=upload_file)
+#        container = view.container
+#        container.add_item(ui.Separator())
+#        container.add_item(ui.TextDisplay(f"""{file_size} {unit} ｜ {mimetype} ｜ Download: {round(download_time, 2)}s"""))
+#        container.add_item(ui.Separator())
+#        container.add_item(ui.TextDisplay("Use /save for better quality. Files over 500MB may fail."))
+#
+#        await interaction.followup.send(view=view, file=upload_file)
+#        #await interaction.followup.send(content="Want better quality? Use /save for large files\n-# no limit but files larger than 500MB can fail", file=discord.File(file, filename=file_name), view=Container())
+#    except Exception as error:
+#        import traceback
+#        print(traceback.format_exc())
+#        await CMD_error(interaction=interaction, error=error)
+#
 @tree.command(name="trim", description="Trim whitespace around a transparent image")
 @app_commands.allowed_installs(users=True, guilds=True)
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
@@ -3126,6 +4134,7 @@ tree.add_command(RobloxGroup())
 
 # EMAIL COMMANDS
 
+'''
 domains = [
     "inkthirsty.xyz"
     # "inkthirsty.xyz", "disuko.duckdns.org", "adamisgay.duckdns.org", "disuko.inkthirsty.xyz",
@@ -3134,6 +4143,14 @@ temp_domains = [
     "collectingdomainslol.duckdns.org", "limpbizkit.duckdns.org",
     "ultraviolence.duckdns.org", "please-donate-domains.duckdns.org", "my-chemical-romance.duckdns.org",
     "twenty-one-pilots.duckdns.org", "duckdns-domains-dont-get-flagged-as-spam.duckdns.org", "russian-roulette-is-rigged.duckdns.org"
+]
+'''
+
+domains = [
+    "comdy.duckdns.org"
+]
+temp_domains = [
+    "comdy.duckdns.org"
 ]
 
 async def create_email_address(email: str):
@@ -3359,132 +4376,132 @@ class EmailGroup(app_commands.Group, name="email", description="email commands")
             except Exception:
                 return
 
-    @app_commands.command(name="block", description="Block an email address")
-    async def CMD_block(self, interaction: discord.Interaction, email: str):
-        await interaction.response.defer(thinking=True)
-        email = email.lower()
-        verify = bool(re.compile(r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$").match(email))
-        if verify:
-            async with SessionLocal() as db_session:
-                user = await get_data(interaction.user)
-                if user:
-                    blocked = user.blockedEmails.copy()
-                    if email in blocked:
-                        await interaction.followup.send(f"`{email}` is already on your block list (remove with /email unblock)")
-                        return
-                    else:
-                        blocked.append(email)
-                    user.blockedEmails = blocked
-                    db_session.add(user)
-                    await db_session.commit()
-            await interaction.followup.send(f"Added `{email}` to block list (remove with /email unblock)")
-        else:
-            await interaction.followup.send(f"Invalid email.")
-
-    @app_commands.command(name="unblock", description="Unblock an email address")
-    async def CMD_unblock(self, interaction: discord.Interaction, email: str):
-        await interaction.response.defer(thinking=True)
-        async with SessionLocal() as db_session:
-            user = await get_data(interaction.user)
-            if user:
-                user.blockedEmails = [i for i in user.blockedEmails if i != email]
-                db_session.add(user)
-                await db_session.commit()
-        await interaction.followup.send(f"Deleted `{email}`")
-
-    @app_commands.command(name="blocklist", description="Check your list of blocked emails")
-    async def CMD_blocklist(self, interaction: discord.Interaction):
-        original_user = interaction.user
-        await interaction.response.defer(thinking=True)
-        embed = discord.Embed(title="Blocked Emails", description="no opps ^_^")
-        async with SessionLocal() as db_session:
-            user = await get_data(original_user)
-            if user:
-                emails = user.blockedEmails
-                if emails and len(emails) > 0:
-                    lines = []
-                    for idx, i in enumerate(emails, start=1):
-                        line = f"{idx}. `{i}`"
-                        lines.append(line)
-
-                    limit = 10
-
-                    class Preview(discord.ui.View):
-                        def __init__(self):
-                            super().__init__()
-                            self.page = 1
-                            self.timeout = None
-
-                        async def update(self, _interaction: discord.Interaction = None):
-                            buttons = [button for button in self.children if isinstance(button, discord.ui.Button)]
-                            buttons[0].disabled = self.page == 1
-                            buttons[1].disabled = self.page == math.ceil(len(lines) / limit)
-                            embed.description = "\n".join(lines[(self.page-1)*limit:self.page*limit])
-                            if _interaction:
-                                await _interaction.response.edit_message(embed=embed, view=self)
-
-                        @discord.ui.button(style=discord.ButtonStyle.grey, emoji="⬅️")
-                        async def scroll_left(self, interaction: discord.Interaction, button: discord.ui.Button):
-                            self.page -= 1
-                            await self.update(interaction)
-
-                        @discord.ui.button(style=discord.ButtonStyle.grey, emoji="➡️")
-                        async def scroll_right(self, interaction: discord.Interaction, button: discord.ui.Button):
-                            self.page += 1
-                            await self.update(interaction)
-
-                        @discord.ui.button(style=discord.ButtonStyle.red, emoji="🗑️")
-                        async def button_clear(self, interaction: discord.Interaction, button: discord.ui.Button):
-                            if interaction.user != original_user:
-                                await interaction.response.send_message("fuck off this aint ur message", ephemeral=True)
-                                return
-                            class Other(discord.ui.View):
-                                def __init__(self):
-                                    super().__init__()
-                                    self.timeout = None
-
-                                @discord.ui.button(style=discord.ButtonStyle.grey, emoji="✅")
-                                async def button1(otherself, interaction2: discord.Interaction, button: discord.ui.Button):
-                                    await interaction2.response.send_message("deleted emails lol", ephemeral=True)
-                                    await interaction.delete_original_response()
-                                    user.blockedEmails = []
-                                    db_session.add(user)
-                                    await db_session.commit()
-                                    await self.update(interaction)
-
-                                @discord.ui.button(style=discord.ButtonStyle.grey, emoji="❌")
-                                async def button2(self, interaction2: discord.Interaction, button: discord.ui.Button):
-                                    await interaction2.response.send_message("Your emails are safe... for now...", ephemeral=True)
-                                    await interaction.delete_original_response()
-                            await interaction.response.send_message(content="Are you sure you want to clear your blocked email list?", ephemeral=True, view=Other())
-                    
-                    view = Preview()
-                    await view.update()
-                    await interaction.followup.send(embed=embed, view=view)
-                    return
-            await interaction.followup.send(embed=embed)
-
-    @CMD_unblock.autocomplete("email")
-    async def find_email(
-        self,
-        interaction: discord.Interaction,
-        email: str = None
-    ) -> List[app_commands.Choice[str]]:
-        async with SessionLocal() as db_session:
-            try:
-                user = await get_data(interaction.user)
-                if user:
-                    emails = user.blockedEmails
-                    return [app_commands.Choice(
-                        name=f"[{emails.index(i)+1}] {i}",
-                        value=i
-                    ) for i in emails if email.lower().strip() in i.lower()][:25]
-                return
-            except Exception:
-                return
-
-            
-# tree.add_command(EmailGroup())
+#    @app_commands.command(name="block", description="Block an email address")
+#    async def CMD_block(self, interaction: discord.Interaction, email: str):
+#        await interaction.response.defer(thinking=True)
+#        email = email.lower()
+#        verify = bool(re.compile(r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$").match(email))
+#        if verify:
+#            async with SessionLocal() as db_session:
+#                user = await get_data(interaction.user)
+#                if user:
+#                    blocked = user.blockedEmails.copy()
+#                    if email in blocked:
+#                        await interaction.followup.send(f"`{email}` is already on your block list (remove with /email unblock)")
+#                        return
+#                    else:
+#                        blocked.append(email)
+#                    user.blockedEmails = blocked
+#                    db_session.add(user)
+#                    await db_session.commit()
+#            await interaction.followup.send(f"Added `{email}` to block list (remove with /email unblock)")
+#        else:
+#            await interaction.followup.send(f"Invalid email.")
+#
+#    @app_commands.command(name="unblock", description="Unblock an email address")
+#    async def CMD_unblock(self, interaction: discord.Interaction, email: str):
+#        await interaction.response.defer(thinking=True)
+#        async with SessionLocal() as db_session:
+#            user = await get_data(interaction.user)
+#            if user:
+#                user.blockedEmails = [i for i in user.blockedEmails if i != email]
+#                db_session.add(user)
+#                await db_session.commit()
+#        await interaction.followup.send(f"Deleted `{email}`")
+#
+##    @app_commands.command(name="blocklist", description="Check your list of blocked emails")
+##    async def CMD_blocklist(self, interaction: discord.Interaction):
+##        original_user = interaction.user
+##        await interaction.response.defer(thinking=True)
+##        embed = discord.Embed(title="Blocked Emails", description="no opps ^_^")
+##        async with SessionLocal() as db_session:
+##            user = await get_data(original_user)
+##            if user:
+##                emails = user.blockedEmails
+##                if emails and len(emails) > 0:
+##                    lines = []
+##                    for idx, i in enumerate(emails, start=1):
+##                        line = f"{idx}. `{i}`"
+##                        lines.append(line)
+##
+##                    limit = 10
+##
+##                    class Preview(discord.ui.View):
+##                        def __init__(self):
+##                            super().__init__()
+##                            self.page = 1
+##                            self.timeout = None
+##
+##                        async def update(self, _interaction: discord.Interaction = None):
+##                            buttons = [button for button in self.children if isinstance(button, discord.ui.Button)]
+##                            buttons[0].disabled = self.page == 1
+##                            buttons[1].disabled = self.page == math.ceil(len(lines) / limit)
+##                            embed.description = "\n".join(lines[(self.page-1)*limit:self.page*limit])
+##                            if _interaction:
+##                                await _interaction.response.edit_message(embed=embed, view=self)
+##
+##                        @discord.ui.button(style=discord.ButtonStyle.grey, emoji="⬅️")
+##                        async def scroll_left(self, interaction: discord.Interaction, button: discord.ui.Button):
+##                            self.page -= 1
+##                            await self.update(interaction)
+##
+##                        @discord.ui.button(style=discord.ButtonStyle.grey, emoji="➡️")
+##                        async def scroll_right(self, interaction: discord.Interaction, button: discord.ui.Button):
+##                            self.page += 1
+##                            await self.update(interaction)
+##
+##                        @discord.ui.button(style=discord.ButtonStyle.red, emoji="🗑️")
+##                        async def button_clear(self, interaction: discord.Interaction, button: discord.ui.Button):
+##                            if interaction.user != original_user:
+##                                await interaction.response.send_message("fuck off this aint ur message", ephemeral=True)
+##                                return
+##                            class Other(discord.ui.View):
+##                                def __init__(self):
+##                                    super().__init__()
+##                                    self.timeout = None
+##
+##                                @discord.ui.button(style=discord.ButtonStyle.grey, emoji="✅")
+##                                async def button1(otherself, interaction2: discord.Interaction, button: discord.ui.Button):
+##                                    await interaction2.response.send_message("deleted emails lol", ephemeral=True)
+##                                    await interaction.delete_original_response()
+##                                    user.blockedEmails = []
+##                                    db_session.add(user)
+##                                    await db_session.commit()
+##                                    await self.update(interaction)
+##
+##                                @discord.ui.button(style=discord.ButtonStyle.grey, emoji="❌")
+##                                async def button2(self, interaction2: discord.Interaction, button: discord.ui.Button):
+##                                    await interaction2.response.send_message("Your emails are safe... for now...", ephemeral=True)
+##                                    await interaction.delete_original_response()
+##                            await interaction.response.send_message(content="Are you sure you want to clear your blocked email list?", ephemeral=True, view=Other())
+##
+##                    view = Preview()
+##                    await view.update()
+##                    await interaction.followup.send(embed=embed, view=view)
+##                    return
+##            await interaction.followup.send(embed=embed)
+#
+#    @CMD_unblock.autocomplete("email")
+#    async def find_email(
+#        self,
+#        interaction: discord.Interaction,
+#        email: str = None
+#    ) -> List[app_commands.Choice[str]]:
+#        async with SessionLocal() as db_session:
+#            try:
+#                user = await get_data(interaction.user)
+#                if user:
+#                    emails = user.blockedEmails
+#                    return [app_commands.Choice(
+#                        name=f"[{emails.index(i)+1}] {i}",
+#                        value=i
+#                    ) for i in emails if email.lower().strip() in i.lower()][:25]
+#                return
+#            except Exception:
+#                return
+#
+#
+tree.add_command(EmailGroup())
 
 
 
@@ -3743,7 +4760,7 @@ class AdminGroup(app_commands.Group, name="admin", description="ADMIN ONLY"):
 
     @app_commands.command(name="restart", description="ADMIN ONLY")
     async def CMD_restart(self, interaction: discord.Interaction):
-        await interaction.response.defer(thinking=True)
+        await interaction.response.defer(thinking=True, ephemeral=True)
         if not admin_check(interaction.user):
             await interaction.followup.send(content="ur not admin lil bro")
             return

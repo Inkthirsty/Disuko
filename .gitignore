@@ -1,10 +1,20 @@
+# Secrets and personal config: real copies stay on your machine, use the *.example files instead
 .env
+.env.*
+!.env.example
 assets/cookies.txt
 assets/robloxkeys.txt
 assets/proxies.txt
 assets/apifykeys.json
-assets/*.exe
+
+# Local data and runtime files
 data.db
+*.db
+reconcile_missing.json
+*.log
+TEMP/
 __pycache__/
 *.pyc
-TEMP/
+
+# Binaries
+assets/*.exe

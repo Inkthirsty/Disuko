@@ -1,0 +1,1 @@
+# Copy to assets/proxies.txt. Never commit the real file
