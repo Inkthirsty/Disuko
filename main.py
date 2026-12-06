@@ -1728,33 +1728,11 @@ async def download_media(url: str, mbLimit: float = None, get_filename: bool = F
 
         # --- Final fallback: embed scraping (Instagram, Reddit, etc.) ---
         if extracheck or (mimetype and "text/html" in mimetype):
-            channel = await client.fetch_channel(environ.get("IMAGE_CHANNEL"))
-            replacements = {
-                "reddit.com": "rxddit.com",
-            }
-            pattern = re.compile(r'(?<=://)(?:www\.)?(instagram\.com|reddit\.com)(?=/|$)')
-
-            def replace_domain(u: str) -> str:
-                def repl(match):
-                    domain = match.group(1)
-                    prefix = "www." if match.group(0).startswith("www.") else ""
-                    return prefix + replacements[domain]
-                return pattern.sub(repl, u)
-
-            url = replace_domain(url)
-            tasks = await asyncio.gather(*[
-                asyncio.create_task(session.head(url, allow_redirects=False, params=i and {"x": time.time(), "i": i}))
-                for i in range(5)
-            ])
-            message = await channel.send("Investigating embed fallback\n" + "\n".join(str(t.url) for t in tasks))
-            for _ in range(5):
-                new_msg = await channel.fetch_message(message.id)
-                try:
-                    test_url = new_msg.embeds[0].thumbnail.url or new_msg.embeds[0].image.url
-                    async with session.get(test_url) as resp:
+            proxy = await embed_proxy_fallback(url)
+            if proxy:
+                async with session.get(proxy, allow_redirects=True) as resp:
+                    if resp.status == 200 and resp.headers.get("Content-Type", "").startswith(("image/", "video/")):
                         return maybe_return(io.BytesIO(await resp.read()), None)
-                except Exception:
-                    await asyncio.sleep(1)
 
         return maybe_return_none()
         
