@@ -1556,6 +1556,7 @@ async def download_media(url: str, mbLimit: float = None, get_filename: bool = F
             ] * repeats
 
             output_file_path = None
+            yt_dlp_reasons_logged = set()
             for label, make_command in yt_dlp_attempts:
                 command = make_command()
                 print(f"yt-dlp attempt {label}:")
@@ -1569,7 +1570,10 @@ async def download_media(url: str, mbLimit: float = None, get_filename: bool = F
                     break
 
                 print(f"yt-dlp failed {label} (rc={returncode}), trying next...")
-                log_download(f"yt-dlp failed {label} (rc={returncode}): {stderr_str.splitlines()[-1] if stderr_str else 'no stderr'}")
+                reason = (stderr_str.splitlines()[-1] if stderr_str else "no stderr")[:160]
+                if reason not in yt_dlp_reasons_logged:
+                    yt_dlp_reasons_logged.add(reason)
+                    log_download(f"yt-dlp failed (rc={returncode}): {reason}")
 
             if output_file_path:
                 video_filename = os.path.basename(output_file_path)
