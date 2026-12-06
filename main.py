@@ -1015,7 +1015,9 @@ def log_download(message: str):
     print(message)
     entries = download_log.get()
     if entries is not None:
-        entries.append(message)
+        short = message if len(message) <= 200 else message[:197] + "..."
+        if short not in entries:
+            entries.append(short)
 
 async def get_embed_proxy_url(url: str, attempts: int = 1) -> str | None:
     # Sends the link to a webhook so Discord builds an embed. Each attempt uses a new adamisgay param, so Discord doesn't reuse an old embed
