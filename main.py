@@ -167,7 +167,7 @@ class EmailView(discord.ui.View):
                         results.append(f"skipped (not a public https link) {link}")
                         continue
                     try:
-                        async with session.get(link, allow_redirects=True) as resp:
+                        async with session.head(link, allow_redirects=True) as resp:
                             results.append(f"{resp.status} {link}")
                     except Exception as err:
                         results.append(f"failed ({type(err).__name__}) {link}")
