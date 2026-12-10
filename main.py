@@ -247,7 +247,7 @@ def email_as_html(raw: bytes) -> bytes:
     if body and body.get_content_type() == "text/plain":
         content = f"<pre>{html.escape(content)}</pre>"
     title = html.escape(msg.get("subject", "Email"))
-    return f"<!doctype html><meta charset='utf-8'><title>{title}</title>{content}".encode("utf-8")
+    return f"<!doctype html><meta charset='utf-8'><title>Email</title><h1>{title}</h1>{content}".encode("utf-8")
 
 async def archive_email(session: aiohttp.ClientSession, message: dict) -> str | None:
     # Copies the message body to the vault so the "Open email" link still works after the message is deleted from smtp.dev
@@ -703,7 +703,7 @@ async def api_view_email(url: str):
     html_out = f"""
     <html>
     <head>
-        <title>{html.escape(subject)}</title>
+        <title>Email</title>
         <style>
             body {{
                 margin: 0;
@@ -762,7 +762,7 @@ async def api_view_email(url: str):
                 <div class="meta">
                     <div><strong>From:</strong> {html.escape(from_addr)}</div>
                     <div><strong>To:</strong> {html.escape(to_addr)}</div>
-                    <div><strong>Subject:</strong> {html.escape(subject)}</div>
+                    <h1>{html.escape(subject)}</h1>
                 </div>
                 <div class="email-body">
                     {clean_body}
