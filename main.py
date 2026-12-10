@@ -118,12 +118,12 @@ class PreviewView(discord.ui.View):
             await interaction.response.send_message(content=self.info, ephemeral=True)
 
 def email_links(raw: bytes) -> list[str]:
-    # Every http(s) link in the email body, without repeats, at most 10
+    # Every https link in the email body, without repeats, at most 10
     msg = BytesParser(policy=policy.default).parsebytes(raw)
     body = msg.get_body(preferencelist=("html", "plain"))
     text = body.get_content() if body else ""
     found = []
-    for link in re.findall(r"https?://[^\s\"'<>]+", text):
+    for link in re.findall(r"https://[^\s\"'<>]+", text):
         link = link.rstrip(").,;")
         if link not in found:
             found.append(link)
