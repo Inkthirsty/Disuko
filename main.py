@@ -10,7 +10,7 @@ from utils import Editor, Errors, Downloader, run_in_executor, to_pixel_art, is_
 from fastapi import FastAPI, Query
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.openapi.utils import get_openapi
-from fastapi.responses import RedirectResponse, JSONResponse, HTMLResponse, StreamingResponse
+from fastapi.responses import RedirectResponse, HTMLResponse, StreamingResponse
 from contextlib import asynccontextmanager
 from urllib.parse import urlencode, urlparse, parse_qs, parse_qsl, unquote, quote
 from typing import List, Union

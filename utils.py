@@ -11,7 +11,7 @@ if you want gifs use esmbot or notsobot they are better bots
 """
 
 from __future__ import annotations
-import aiohttp, asyncio, functools, io, inspect, time, os, platform, magic, cv2, re, base64, json, numpy as np, torch, random
+import aiohttp, asyncio, functools, io, inspect, time, os, platform, magic, cv2, re, base64, json, numpy as np, torch
 from PIL import Image, ImageDraw, ImageFilter, ImageChops
 from typing import List, Union, Tuple, Literal
 from bs4 import BeautifulSoup
