@@ -117,6 +117,44 @@ class PreviewView(discord.ui.View):
         async def callback(self, interaction: discord.Interaction):
             await interaction.response.send_message(content=self.info, ephemeral=True)
 
+def email_links(raw: bytes) -> list[str]:
+    # Every http(s) link in the email body, without repeats, at most 10
+    msg = BytesParser(policy=policy.default).parsebytes(raw)
+    body = msg.get_body(preferencelist=("html", "plain"))
+    text = body.get_content() if body else ""
+    found = []
+    for link in re.findall(r"https?://[^\s\"'<>]+", text):
+        link = link.rstrip(").,;")
+        if link not in found:
+            found.append(link)
+    return found[:10]
+
+class EmailView(discord.ui.View):
+    # Open Email is a link button. Click All Links For Me sends a GET request to each link in the email
+    def __init__(self, open_url: str | None, links: list[str]):
+        super().__init__(timeout=None)
+        if open_url:
+            self.add_item(discord.ui.Button(label="Open Email", style=discord.ButtonStyle.link, url=open_url))
+        if links:
+            self.add_item(self.ClickAll(links))
+
+    class ClickAll(discord.ui.Button):
+        def __init__(self, links: list[str]):
+            super().__init__(label="Click All Links For Me", style=discord.ButtonStyle.gray)
+            self.links = links
+
+        async def callback(self, interaction: discord.Interaction):
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            results = []
+            async with aiohttp.ClientSession(headers={"User-Agent": DISCORD_USER_AGENT}, timeout=aiohttp.ClientTimeout(total=15)) as session:
+                for link in self.links:
+                    try:
+                        async with session.get(link, allow_redirects=True) as resp:
+                            results.append(f"{resp.status} {link}")
+                    except Exception as err:
+                        results.append(f"failed ({type(err).__name__}) {link}")
+            await interaction.followup.send("\n".join(results), ephemeral=True)
+
 INBOX_POLL_SECONDS = 5
 ACCOUNT_SWEEP_SECONDS = 60 * 10
 ORPHAN_GRACE_SECONDS = 60 * 10
@@ -177,8 +215,7 @@ async def forward_unowned(session: aiohttp.ClientSession, address: str):
             embed.set_footer(text=f"To: {address}")
             archived = await archive_email(session, message)
             if archived:
-                embed.description = (embed.description or "") + f"\n[Open email]({archived})"
-            await channel.send(embed=embed)
+                await channel.send(embed=embed, view=EmailView(archived, []) if archived else None)
             await session.delete(f"https://api.smtp.dev{message.get('@id')}")
 
 CLEANUP_ENABLED = False  # set to True to let the sweep delete smtp.dev accounts nobody owns and saved emails that no longer exist
@@ -309,9 +346,9 @@ async def check_inboxes():
                                                         )
                                                         author = message.get("from")
                                                         sender = author.get("address").lower()
-#                                                        if sender in user.blockedEmails:
-#                                                            await session.delete(f"https://api.smtp.dev{message.get('@id')}")
-#                                                            continue
+                                                        if sender in user.blockedEmails:
+                                                            await session.delete(f"https://api.smtp.dev{message.get('@id')}")
+                                                            continue
                                                         embed.set_author(
                                                             name=f"From: {author.get('name')} ({author.get('address')})"
                                                         )
@@ -320,7 +357,12 @@ async def check_inboxes():
                                                             link = archived
                                                         else:
                                                             link = f"https://disuko.inkthirsty.xyz/view-email?{urlencode({'url': message.get('downloadUrl')})}"
-                                                        embed.description = (embed.description or "") + f"\n[Open email]({link})"
+                                                        links = []
+                                                        try:
+                                                            async with session.get(f"https://api.smtp.dev{message.get('downloadUrl')}") as raw_resp:
+                                                                links = email_links(await raw_resp.read())
+                                                        except Exception as error:
+                                                            print(f"Could not read email links: {error!r}")
                                                         recipients = [i.get("address") for i in message.get("to") if i.get("address").split("@")[0].replace(".", "").lower() == email.get("email").split("@")[0].lower()]
                                                         embed.set_footer(text=len(recipients) > 0 and recipients[0] or email.get("email"))
 
@@ -354,7 +396,7 @@ async def check_inboxes():
 #                                                            """
 #
 #                                                        await discordUser.send(embed=embed, view=View(sender))
-                                                        await discordUser.send(embed=embed)
+                                                        await discordUser.send(embed=embed, view=EmailView(link, links))
                                                         if archived and not TESTING:
                                                             await session.delete(f"https://api.smtp.dev{message.get('@id')}")
                                                         else:
@@ -2561,6 +2603,14 @@ def get_proxy_url(url: str, return_both: bool = False, refresh: bool = False, pa
 
 MODE_KIND = {"photo": "photo", "video": "video"}
 
+async def recent_link_in(channel) -> str | None:
+    # The newest link in the last 20 messages of a channel, or None
+    async for message in channel.history(limit=20):
+        for link in re.findall(r"(https?://[^\s,!?]+)", message.content or ""):
+            if valid_url(link):
+                return link
+    return None
+
 async def twitter_media(url: str) -> tuple:
     # Returns (screen name, tweet text, media list) from fxtwitter's api
     match = re.search(r"/([^/]+)/status/(\d+)", urlparse(url).path)
@@ -2758,8 +2808,13 @@ async def verify_twitter_url(url: str) -> str:
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.choices(mode=[app_commands.Choice(name="Photo", value="photo"), app_commands.Choice(name="Video", value="video")])
 @app_commands.describe(page="Item number, 0 for none", raw="Link straight to the file when a proxy has one")
-async def CMD_proxy(interaction: discord.Interaction, url: str, hide: bool = False, page: app_commands.Range[int, 0, 20] = None, mode: str = None, raw: bool = False):
+async def CMD_proxy(interaction: discord.Interaction, url: str = None, hide: bool = False, page: app_commands.Range[int, 0, 20] = None, mode: str = None, raw: bool = False):
     await interaction.response.defer(thinking=True, ephemeral=hide)
+    if url is None:
+        url = await recent_link_in(interaction.channel)
+    if url is None:
+        await interaction.followup.send("No link found in this channel")
+        return
     async with aiohttp.ClientSession() as session:
         try:
             if raw:
@@ -2798,8 +2853,13 @@ async def CMD_proxy(interaction: discord.Interaction, url: str, hide: bool = Fal
 @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @app_commands.choices(mode=[app_commands.Choice(name="Photo", value="photo"), app_commands.Choice(name="Video", value="video")])
 @app_commands.describe(page="Item number, 0 for none")
-async def CMD_proxy2(interaction: discord.Interaction, url: str, hide: bool = False, page: app_commands.Range[int, 0, 20] = None, mode: str = None):
+async def CMD_proxy2(interaction: discord.Interaction, url: str = None, hide: bool = False, page: app_commands.Range[int, 0, 20] = None, mode: str = None):
     await interaction.response.defer(thinking=True, ephemeral=hide)
+    if url is None:
+        url = await recent_link_in(interaction.channel)
+    if url is None:
+        await interaction.followup.send("No link found in this channel")
+        return
     async with aiohttp.ClientSession() as session:
         try:
             url, page = await resolve_media_url(url, page, mode)
@@ -2933,7 +2993,7 @@ if TESTING:
 #                    images = [embed.image and embed.image.url for embed in i.embeds]
 #                    thumbnails = [embed.thumbnail and embed.thumbnail.url for embed in i.embeds]
 #                    links = re.findall(r"(https?://[^\s,!?]+|www\.[^\s,!?]+|ftp://[^\s,!?]+)", i.content)
-#                    urls.extend([url for url in attachments + images + thumbnails + links if valid_url(url)])
+#                    urls.extend([url for url in links + attachments + images + thumbnails if valid_url(url)])
 #                    if len(urls) > 0:
 #                        break
 #                url = urls[0]
@@ -4174,7 +4234,7 @@ class EmailGroup(app_commands.Group, name="email", description="email commands")
                 db_session.add(user)
                 await db_session.commit()
         await create_email_address(email)
-        await interaction.followup.send(f"Created email `{email}`")
+        await interaction.followup.send(f"Created email `{email}`", view=PreviewView(prompt="Copy Address", info=email))
 
     lengths = {
         "15 minutes": 60*15,
@@ -4360,131 +4420,131 @@ class EmailGroup(app_commands.Group, name="email", description="email commands")
             except Exception:
                 return
 
-#    @app_commands.command(name="block", description="Block an email address")
-#    async def CMD_block(self, interaction: discord.Interaction, email: str):
-#        await interaction.response.defer(thinking=True)
-#        email = email.lower()
-#        verify = bool(re.compile(r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$").match(email))
-#        if verify:
-#            async with SessionLocal() as db_session:
-#                user = await get_data(interaction.user)
-#                if user:
-#                    blocked = user.blockedEmails.copy()
-#                    if email in blocked:
-#                        await interaction.followup.send(f"`{email}` is already on your block list (remove with /email unblock)")
-#                        return
-#                    else:
-#                        blocked.append(email)
-#                    user.blockedEmails = blocked
-#                    db_session.add(user)
-#                    await db_session.commit()
-#            await interaction.followup.send(f"Added `{email}` to block list (remove with /email unblock)")
-#        else:
-#            await interaction.followup.send(f"Invalid email.")
-#
-#    @app_commands.command(name="unblock", description="Unblock an email address")
-#    async def CMD_unblock(self, interaction: discord.Interaction, email: str):
-#        await interaction.response.defer(thinking=True)
-#        async with SessionLocal() as db_session:
-#            user = await get_data(interaction.user)
-#            if user:
-#                user.blockedEmails = [i for i in user.blockedEmails if i != email]
-#                db_session.add(user)
-#                await db_session.commit()
-#        await interaction.followup.send(f"Deleted `{email}`")
-#
-##    @app_commands.command(name="blocklist", description="Check your list of blocked emails")
-##    async def CMD_blocklist(self, interaction: discord.Interaction):
-##        original_user = interaction.user
-##        await interaction.response.defer(thinking=True)
-##        embed = discord.Embed(title="Blocked Emails", description="no opps ^_^")
-##        async with SessionLocal() as db_session:
-##            user = await get_data(original_user)
-##            if user:
-##                emails = user.blockedEmails
-##                if emails and len(emails) > 0:
-##                    lines = []
-##                    for idx, i in enumerate(emails, start=1):
-##                        line = f"{idx}. `{i}`"
-##                        lines.append(line)
-##
-##                    limit = 10
-##
-##                    class Preview(discord.ui.View):
-##                        def __init__(self):
-##                            super().__init__()
-##                            self.page = 1
-##                            self.timeout = None
-##
-##                        async def update(self, _interaction: discord.Interaction = None):
-##                            buttons = [button for button in self.children if isinstance(button, discord.ui.Button)]
-##                            buttons[0].disabled = self.page == 1
-##                            buttons[1].disabled = self.page == math.ceil(len(lines) / limit)
-##                            embed.description = "\n".join(lines[(self.page-1)*limit:self.page*limit])
-##                            if _interaction:
-##                                await _interaction.response.edit_message(embed=embed, view=self)
-##
-##                        @discord.ui.button(style=discord.ButtonStyle.grey, emoji="⬅️")
-##                        async def scroll_left(self, interaction: discord.Interaction, button: discord.ui.Button):
-##                            self.page -= 1
-##                            await self.update(interaction)
-##
-##                        @discord.ui.button(style=discord.ButtonStyle.grey, emoji="➡️")
-##                        async def scroll_right(self, interaction: discord.Interaction, button: discord.ui.Button):
-##                            self.page += 1
-##                            await self.update(interaction)
-##
-##                        @discord.ui.button(style=discord.ButtonStyle.red, emoji="🗑️")
-##                        async def button_clear(self, interaction: discord.Interaction, button: discord.ui.Button):
-##                            if interaction.user != original_user:
-##                                await interaction.response.send_message("fuck off this aint ur message", ephemeral=True)
-##                                return
-##                            class Other(discord.ui.View):
-##                                def __init__(self):
-##                                    super().__init__()
-##                                    self.timeout = None
-##
-##                                @discord.ui.button(style=discord.ButtonStyle.grey, emoji="✅")
-##                                async def button1(otherself, interaction2: discord.Interaction, button: discord.ui.Button):
-##                                    await interaction2.response.send_message("deleted emails lol", ephemeral=True)
-##                                    await interaction.delete_original_response()
-##                                    user.blockedEmails = []
-##                                    db_session.add(user)
-##                                    await db_session.commit()
-##                                    await self.update(interaction)
-##
-##                                @discord.ui.button(style=discord.ButtonStyle.grey, emoji="❌")
-##                                async def button2(self, interaction2: discord.Interaction, button: discord.ui.Button):
-##                                    await interaction2.response.send_message("Your emails are safe... for now...", ephemeral=True)
-##                                    await interaction.delete_original_response()
-##                            await interaction.response.send_message(content="Are you sure you want to clear your blocked email list?", ephemeral=True, view=Other())
-##
-##                    view = Preview()
-##                    await view.update()
-##                    await interaction.followup.send(embed=embed, view=view)
-##                    return
-##            await interaction.followup.send(embed=embed)
-#
-#    @CMD_unblock.autocomplete("email")
-#    async def find_email(
-#        self,
-#        interaction: discord.Interaction,
-#        email: str = None
-#    ) -> List[app_commands.Choice[str]]:
-#        async with SessionLocal() as db_session:
-#            try:
-#                user = await get_data(interaction.user)
-#                if user:
-#                    emails = user.blockedEmails
-#                    return [app_commands.Choice(
-#                        name=f"[{emails.index(i)+1}] {i}",
-#                        value=i
-#                    ) for i in emails if email.lower().strip() in i.lower()][:25]
-#                return
-#            except Exception:
-#                return
-#
-#
+    @app_commands.command(name="block", description="Block an email address")
+    async def CMD_block(self, interaction: discord.Interaction, email: str):
+        await interaction.response.defer(thinking=True)
+        email = email.lower()
+        verify = bool(re.compile(r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$").match(email))
+        if verify:
+            async with SessionLocal() as db_session:
+                user = await get_data(interaction.user)
+                if user:
+                    blocked = user.blockedEmails.copy()
+                    if email in blocked:
+                        await interaction.followup.send(f"`{email}` is already on your block list (remove with /email unblock)")
+                        return
+                    else:
+                        blocked.append(email)
+                    user.blockedEmails = blocked
+                    db_session.add(user)
+                    await db_session.commit()
+            await interaction.followup.send(f"Added `{email}` to block list (remove with /email unblock)")
+        else:
+            await interaction.followup.send(f"Invalid email.")
+
+    @app_commands.command(name="unblock", description="Unblock an email address")
+    async def CMD_unblock(self, interaction: discord.Interaction, email: str):
+        await interaction.response.defer(thinking=True)
+        async with SessionLocal() as db_session:
+            user = await get_data(interaction.user)
+            if user:
+                user.blockedEmails = [i for i in user.blockedEmails if i != email]
+                db_session.add(user)
+                await db_session.commit()
+        await interaction.followup.send(f"Deleted `{email}`")
+
+    @app_commands.command(name="blocklist", description="Check your list of blocked emails")
+    async def CMD_blocklist(self, interaction: discord.Interaction):
+        original_user = interaction.user
+        await interaction.response.defer(thinking=True)
+        embed = discord.Embed(title="Blocked Emails", description="no opps ^_^")
+        async with SessionLocal() as db_session:
+            user = await get_data(original_user)
+            if user:
+                emails = user.blockedEmails
+                if emails and len(emails) > 0:
+                    lines = []
+                    for idx, i in enumerate(emails, start=1):
+                        line = f"{idx}. `{i}`"
+                        lines.append(line)
+
+                    limit = 10
+
+                    class Preview(discord.ui.View):
+                        def __init__(self):
+                            super().__init__()
+                            self.page = 1
+                            self.timeout = None
+
+                        async def update(self, _interaction: discord.Interaction = None):
+                            buttons = [button for button in self.children if isinstance(button, discord.ui.Button)]
+                            buttons[0].disabled = self.page == 1
+                            buttons[1].disabled = self.page == math.ceil(len(lines) / limit)
+                            embed.description = "\n".join(lines[(self.page-1)*limit:self.page*limit])
+                            if _interaction:
+                                await _interaction.response.edit_message(embed=embed, view=self)
+
+                        @discord.ui.button(style=discord.ButtonStyle.grey, emoji="⬅️")
+                        async def scroll_left(self, interaction: discord.Interaction, button: discord.ui.Button):
+                            self.page -= 1
+                            await self.update(interaction)
+
+                        @discord.ui.button(style=discord.ButtonStyle.grey, emoji="➡️")
+                        async def scroll_right(self, interaction: discord.Interaction, button: discord.ui.Button):
+                            self.page += 1
+                            await self.update(interaction)
+
+                        @discord.ui.button(style=discord.ButtonStyle.red, emoji="🗑️")
+                        async def button_clear(self, interaction: discord.Interaction, button: discord.ui.Button):
+                            if interaction.user != original_user:
+                                await interaction.response.send_message("fuck off this aint ur message", ephemeral=True)
+                                return
+                            class Other(discord.ui.View):
+                                def __init__(self):
+                                    super().__init__()
+                                    self.timeout = None
+
+                                @discord.ui.button(style=discord.ButtonStyle.grey, emoji="✅")
+                                async def button1(otherself, interaction2: discord.Interaction, button: discord.ui.Button):
+                                    await interaction2.response.send_message("deleted emails lol", ephemeral=True)
+                                    await interaction.delete_original_response()
+                                    user.blockedEmails = []
+                                    db_session.add(user)
+                                    await db_session.commit()
+                                    await self.update(interaction)
+
+                                @discord.ui.button(style=discord.ButtonStyle.grey, emoji="❌")
+                                async def button2(self, interaction2: discord.Interaction, button: discord.ui.Button):
+                                    await interaction2.response.send_message("Your emails are safe... for now...", ephemeral=True)
+                                    await interaction.delete_original_response()
+                            await interaction.response.send_message(content="Are you sure you want to clear your blocked email list?", ephemeral=True, view=Other())
+
+                    view = Preview()
+                    await view.update()
+                    await interaction.followup.send(embed=embed, view=view)
+                    return
+            await interaction.followup.send(embed=embed)
+
+    @CMD_unblock.autocomplete("email")
+    async def find_email(
+        self,
+        interaction: discord.Interaction,
+        email: str = None
+    ) -> List[app_commands.Choice[str]]:
+        async with SessionLocal() as db_session:
+            try:
+                user = await get_data(interaction.user)
+                if user:
+                    emails = user.blockedEmails
+                    return [app_commands.Choice(
+                        name=f"[{emails.index(i)+1}] {i}",
+                        value=i
+                    ) for i in emails if email.lower().strip() in i.lower()][:25]
+                return
+            except Exception:
+                return
+
+
 tree.add_command(EmailGroup())
 
 
