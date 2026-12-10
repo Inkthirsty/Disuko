@@ -261,7 +261,8 @@ def email_as_html(raw: bytes) -> bytes:
             parts = [f"<p><em>No readable text. Parts in this email:</em></p><ul>{listing}</ul>"]
         content = "".join(parts)
     title = html.escape(msg.get("subject", "Email"))
-    return f"<!doctype html><meta charset='utf-8'><title>Email</title><h1>{title}</h1>{content}".encode("utf-8")
+    style = "<style>body{max-width:700px;margin:0 auto;padding:16px;text-align:center}h1{text-align:center}</style>"
+    return f"<!doctype html><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>{style}<title>Email</title><h1>{title}</h1>{content}".encode("utf-8")
 
 async def rehost_email_images(raw: bytes, page_html: str) -> str:
     # Re-uploads the email's images to the vault: inline cid: images from the email itself, and remote https images
