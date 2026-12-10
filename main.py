@@ -243,9 +243,19 @@ async def delete_smtp_account(session: aiohttp.ClientSession, address: str):
 def email_as_html(raw: bytes) -> bytes:
     msg = BytesParser(policy=policy.default).parsebytes(raw)
     body = msg.get_body(preferencelist=("html", "plain"))
-    content = body.get_content() if body else ""
-    if body and body.get_content_type() == "text/plain":
-        content = f"<pre>{html.escape(content)}</pre>"
+    body_text = body.get_content() if body else ""
+    content = body_text
+    if body and body.get_content_type() == "text/plain" and body_text.strip():
+        content = f"<pre>{html.escape(body_text)}</pre>"
+    if not body_text.strip():
+        # the chosen body was empty, so use every text part that has something in it
+        parts = []
+        for part in msg.walk():
+            if part.get_content_type().startswith("text/") and not part.is_attachment():
+                text_part = part.get_content()
+                if text_part.strip():
+                    parts.append(text_part if part.get_content_type() == "text/html" else f"<pre>{html.escape(text_part)}</pre>")
+        content = "".join(parts) or "<p><em>This email has no text content.</em></p>"
     title = html.escape(msg.get("subject", "Email"))
     return f"<!doctype html><meta charset='utf-8'><title>Email</title><h1>{title}</h1>{content}".encode("utf-8")
 
