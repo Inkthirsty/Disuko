@@ -144,6 +144,20 @@ def is_public_https(link: str) -> bool:
             return False
     return True
 
+def email_preview(raw: bytes, limit: int = 1000) -> str:
+    # The start of the email's text, longer than the short intro from smtp.dev
+    msg = BytesParser(policy=policy.default).parsebytes(raw)
+    body = msg.get_body(preferencelist=("plain", "html"))
+    text = body.get_content() if body else ""
+    if body and body.get_content_type() == "text/html":
+        text = BeautifulSoup(text, "html.parser").get_text("\n")
+    text = re.sub(r"\n\s*\n+", "\n\n", text).strip()
+    return text[:limit] + ("..." if len(text) > limit else "")
+
+def wrap_links(text: str) -> str:
+    # <link> stops Discord from embedding it
+    return re.sub(r"https?://[^\s<>]+", lambda match: f"<{match.group(0)}>", text or "")
+
 def email_attachments(raw: bytes) -> list:
     # (filename, mime type, bytes) for every attachment in the email
     msg = BytesParser(policy=policy.default).parsebytes(raw)
@@ -171,9 +185,9 @@ class ClickAllButton(discord.ui.Button):
                     continue
                 try:
                     async with session.get(link, allow_redirects=True) as resp:
-                        results.append(f"{resp.status} {link}")
+                        results.append(f"{resp.status} <{link}>")
                 except Exception as err:
-                    results.append(f"failed ({type(err).__name__}) {link}")
+                    results.append(f"failed ({type(err).__name__}) <{link}>")
         await interaction.followup.send("\n".join(results), ephemeral=True)
 
 async def email_timeout(view, message):
@@ -209,7 +223,7 @@ class EmailLayout(discord.ui.LayoutView):
             discord.ui.TextDisplay(f"### {subject}"),
             discord.ui.TextDisplay(f"**From:** {sender}\n**To:** {recipient}"),
             discord.ui.Separator(),
-            discord.ui.TextDisplay(intro or "*(no preview)*"),
+            discord.ui.TextDisplay(wrap_links(intro) or "*(no preview)*"),
         ]
         if images:
             body += [discord.ui.Separator(), discord.ui.MediaGallery(*[discord.MediaGalleryItem(url) for url in images])]
@@ -528,7 +542,7 @@ async def check_inboxes():
                                                                 images.append(url)
                                                             elif url:
                                                                 files.append((name, url))
-                                                        view = EmailLayout(subject, sender_line, recipient, intro, link, links, images, files)
+                                                        view = EmailLayout(subject, sender_line, recipient, email_preview(raw) or intro, link, links, images, files)
                                                         view.message = await discordUser.send(view=view)
                                                         if archived and not TESTING:
                                                             await session.delete(f"https://api.smtp.dev{message.get('@id')}")
