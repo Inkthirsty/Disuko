@@ -147,7 +147,8 @@ def is_public_https(link: str) -> bool:
 class EmailView(discord.ui.View):
     # Open Email is a link button. Click All Links For Me sends a GET request to each link in the email
     def __init__(self, open_url: str | None, links: list[str]):
-        super().__init__(timeout=None)
+        super().__init__(timeout=600)
+        self.message = None
         if open_url:
             self.add_item(discord.ui.Button(label="Open Email", style=discord.ButtonStyle.link, url=open_url))
         if links:
@@ -159,7 +160,8 @@ class EmailView(discord.ui.View):
             self.links = links
 
         async def callback(self, interaction: discord.Interaction):
-            await interaction.response.defer(ephemeral=True, thinking=True)
+            self.disabled = True
+            await interaction.response.edit_message(view=self.view)
             results = []
             async with aiohttp.ClientSession(headers={"User-Agent": DISCORD_USER_AGENT}, timeout=aiohttp.ClientTimeout(total=15)) as session:
                 for link in self.links:
@@ -173,7 +175,17 @@ class EmailView(discord.ui.View):
                         results.append(f"failed ({type(err).__name__}) {link}")
             await interaction.followup.send("\n".join(results), ephemeral=True)
 
-INBOX_POLL_SECONDS = 5
+    async def on_timeout(self):
+        for item in self.children:
+            if isinstance(item, discord.ui.Button) and item.label == "Click All Links For Me":
+                item.disabled = True
+        if self.message:
+            try:
+                await self.message.edit(view=self)
+            except discord.HTTPException:
+                pass
+
+INBOX_POLL_SECONDS = 2
 ACCOUNT_SWEEP_SECONDS = 60 * 10
 ORPHAN_GRACE_SECONDS = 60 * 10
 UNOWNED_EMAIL_CHANNEL = 1568059673683169451
@@ -414,7 +426,8 @@ async def check_inboxes():
 #                                                            """
 #
 #                                                        await discordUser.send(embed=embed, view=View(sender))
-                                                        await discordUser.send(embed=embed, view=EmailView(link, links))
+                                                        view = EmailView(link, links)
+                                                        view.message = await discordUser.send(embed=embed, view=view)
                                                         if archived and not TESTING:
                                                             await session.delete(f"https://api.smtp.dev{message.get('@id')}")
                                                         else:
