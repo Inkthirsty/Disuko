@@ -1,6 +1,7 @@
 # Disuko
+Disuko is over 5 years of spaghetti code but if you want to steal some code from it feel free 
 
-Disuko is over 5 years of spaghetti code but if you want to steal some code from it feel free.
+there is A LOT of stuff here that probably should not be here like too many imports
 
 A Discord bot that downloads and re-hosts media from social sites (Instagram, TikTok, X, Threads, Reddit, Facebook, YouTube, Pinterest, Bluesky and more), makes pixel art, and runs temporary email addresses.
 
