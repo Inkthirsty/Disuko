@@ -144,46 +144,85 @@ def is_public_https(link: str) -> bool:
             return False
     return True
 
+def email_attachments(raw: bytes) -> list:
+    # (filename, mime type, bytes) for every attachment in the email
+    msg = BytesParser(policy=policy.default).parsebytes(raw)
+    found = []
+    for part in msg.iter_attachments():
+        name = part.get_filename()
+        if name:
+            found.append((name, part.get_content_type(), part.get_payload(decode=True) or b""))
+    return found
+
+class ClickAllButton(discord.ui.Button):
+    # Sends a GET request to each public https link in the email, then greys itself out
+    def __init__(self, links: list[str]):
+        super().__init__(label="Click All Links For Me", style=discord.ButtonStyle.gray)
+        self.links = links
+
+    async def callback(self, interaction: discord.Interaction):
+        self.disabled = True
+        await interaction.response.edit_message(view=self.view)
+        results = []
+        async with aiohttp.ClientSession(headers={"User-Agent": DISCORD_USER_AGENT}, timeout=aiohttp.ClientTimeout(total=5)) as session:
+            for link in self.links:
+                if not is_public_https(link):
+                    results.append(f"skipped (not a public https link) {link}")
+                    continue
+                try:
+                    async with session.get(link, allow_redirects=True) as resp:
+                        results.append(f"{resp.status} {link}")
+                except Exception as err:
+                    results.append(f"failed ({type(err).__name__}) {link}")
+        await interaction.followup.send("\n".join(results), ephemeral=True)
+
+async def email_timeout(view, message):
+    # Greys out Click All Links after 10 minutes, so the button only works for a while
+    for item in view.walk_children():
+        if isinstance(item, ClickAllButton):
+            item.disabled = True
+    if message:
+        try:
+            await message.edit(view=view)
+        except discord.HTTPException:
+            pass
+
 class EmailView(discord.ui.View):
-    # Open Email is a link button. Click All Links For Me sends a GET request to each link in the email
+    # Open Email as a link button, plus Click All Links for the email's links
     def __init__(self, open_url: str | None, links: list[str]):
         super().__init__(timeout=600)
         self.message = None
         if open_url:
             self.add_item(discord.ui.Button(label="Open Email", style=discord.ButtonStyle.link, url=open_url))
         if links:
-            self.add_item(self.ClickAll(links))
-
-    class ClickAll(discord.ui.Button):
-        def __init__(self, links: list[str]):
-            super().__init__(label="Click All Links For Me", style=discord.ButtonStyle.gray)
-            self.links = links
-
-        async def callback(self, interaction: discord.Interaction):
-            self.disabled = True
-            await interaction.response.edit_message(view=self.view)
-            results = []
-            async with aiohttp.ClientSession(headers={"User-Agent": DISCORD_USER_AGENT}, timeout=aiohttp.ClientTimeout(total=15)) as session:
-                for link in self.links:
-                    if not is_public_https(link):
-                        results.append(f"skipped (not a public https link) {link}")
-                        continue
-                    try:
-                        async with session.get(link, allow_redirects=True, timeout=aiohttp.ClientTimeout(total=5)) as resp:
-                            results.append(f"{resp.status} {link}")
-                    except Exception as err:
-                        results.append(f"failed ({type(err).__name__}) {link}")
-            await interaction.followup.send("\n".join(results), ephemeral=True)
+            self.add_item(ClickAllButton(links))
 
     async def on_timeout(self):
-        for item in self.children:
-            if isinstance(item, discord.ui.Button) and item.label == "Click All Links For Me":
-                item.disabled = True
-        if self.message:
-            try:
-                await self.message.edit(view=self)
-            except discord.HTTPException:
-                pass
+        await email_timeout(self, self.message)
+
+class EmailLayout(discord.ui.LayoutView):
+    # The inbox email as one container: subject, sender, preview, attachments and buttons
+    def __init__(self, subject: str, sender: str, recipient: str, intro: str, open_url: str, links: list[str], images: list[str], files: list):
+        super().__init__(timeout=600)
+        self.message = None
+        body = [
+            discord.ui.TextDisplay(f"### {subject}"),
+            discord.ui.TextDisplay(f"**From:** {sender}\n**To:** {recipient}"),
+            discord.ui.Separator(),
+            discord.ui.TextDisplay(intro or "*(no preview)*"),
+        ]
+        if images:
+            body += [discord.ui.Separator(), discord.ui.MediaGallery(*[discord.MediaGalleryItem(url) for url in images])]
+        if files:
+            body += [discord.ui.Separator(), discord.ui.TextDisplay("**Attachments**\n" + "\n".join(f"[{name}]({url})" for name, url in files))]
+        buttons = discord.ui.ActionRow(discord.ui.Button(label="Open Email", style=discord.ButtonStyle.link, url=open_url))
+        if links:
+            buttons.add_item(ClickAllButton(links))
+        body += [discord.ui.Separator(), buttons]
+        self.add_item(discord.ui.Container(*body, accent_colour=discord.Colour.blurple()))
+
+    async def on_timeout(self):
+        await email_timeout(self, self.message)
 
 INBOX_POLL_SECONDS = 2
 ACCOUNT_SWEEP_SECONDS = 60 * 10
@@ -368,33 +407,28 @@ async def check_inboxes():
                                                 if not message.get("isRead"):
                                                     try:
                                                         discordUser = await client.fetch_user(user.uid)
-                                                        embed = discord.Embed(
-                                                            title=message.get("subject"),
-                                                            description=message.get("intro"),
-                                                            color=discord.Color.blurple(),
-                                                            # timestamp=datetime.fromisoformat(message.get("createdAt"))
-                                                        )
                                                         author = message.get("from")
                                                         sender = author.get("address").lower()
                                                         if sender in user.blockedEmails:
                                                             await session.delete(f"https://api.smtp.dev{message.get('@id')}")
                                                             continue
-                                                        embed.set_author(
-                                                            name=f"From: {author.get('name')} ({author.get('address')})"
-                                                        )
+                                                        subject = message.get("subject") or "No subject"
+                                                        intro = message.get("intro")
+                                                        sender_line = f"{author.get('name')} ({author.get('address')})"
                                                         archived = await archive_email(session, message)
                                                         if archived:
                                                             link = archived
                                                         else:
                                                             link = f"https://disuko.inkthirsty.xyz/view-email?{urlencode({'url': message.get('downloadUrl')})}"
-                                                        links = []
+                                                        raw = b""
                                                         try:
                                                             async with session.get(f"https://api.smtp.dev{message.get('downloadUrl')}") as raw_resp:
-                                                                links = email_links(await raw_resp.read())
+                                                                raw = await raw_resp.read()
                                                         except Exception as error:
-                                                            print(f"Could not read email links: {error!r}")
+                                                            print(f"Could not read email: {error!r}")
+                                                        links = email_links(raw)
                                                         recipients = [i.get("address") for i in message.get("to") if i.get("address").split("@")[0].replace(".", "").lower() == email.get("email").split("@")[0].lower()]
-                                                        embed.set_footer(text=len(recipients) > 0 and recipients[0] or email.get("email"))
+                                                        recipient = (len(recipients) > 0 and recipients[0]) or email.get("email")
 
 #                                                        class View(discord.ui.View):
 #                                                            def __init__(self, sender: str):
@@ -426,8 +460,19 @@ async def check_inboxes():
 #                                                            """
 #
 #                                                        await discordUser.send(embed=embed, view=View(sender))
-                                                        view = EmailView(link, links)
-                                                        view.message = await discordUser.send(embed=embed, view=view)
+                                                        images, files = [], []
+                                                        for name, mime, data in email_attachments(raw)[:5]:
+                                                            try:
+                                                                url = await upload_file(io.BytesIO(data), name.rsplit(".", 1)[-1], file_name=name)
+                                                            except Exception as error:
+                                                                print(f"Could not upload attachment {name}: {error!r}")
+                                                                continue
+                                                            if url and mime.startswith("image/"):
+                                                                images.append(url)
+                                                            elif url:
+                                                                files.append((name, url))
+                                                        view = EmailLayout(subject, sender_line, recipient, intro, link, links, images, files)
+                                                        view.message = await discordUser.send(view=view)
                                                         if archived and not TESTING:
                                                             await session.delete(f"https://api.smtp.dev{message.get('@id')}")
                                                         else:
