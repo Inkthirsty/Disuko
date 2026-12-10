@@ -117,14 +117,22 @@ class PreviewView(discord.ui.View):
         async def callback(self, interaction: discord.Interaction):
             await interaction.response.send_message(content=self.info, ephemeral=True)
 
+FILE_LINK_EXTENSIONS = (
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".ico", ".avif", ".heic", ".tif", ".tiff",
+    ".mp4", ".webm", ".mov", ".mp3", ".wav", ".ogg", ".pdf", ".zip", ".rar", ".7z", ".exe", ".apk",
+)
+
 def email_links(raw: bytes) -> list[str]:
-    # Every https link in the email body, without repeats, at most 10
+    # Every https link in the email's HTML source (covers href and plain text), without repeats, at most 10.
+    # Skips links that point at a file (images, videos, documents, archives)
     msg = BytesParser(policy=policy.default).parsebytes(raw)
     body = msg.get_body(preferencelist=("html", "plain"))
     text = body.get_content() if body else ""
     found = []
     for link in re.findall(r"https://[^\s\"'<>]+", text):
-        link = link.rstrip(").,;")
+        link = html.unescape(link).rstrip(").,;")  # &amp; in href means & in the real URL
+        if urlparse(link).path.lower().endswith(FILE_LINK_EXTENSIONS):
+            continue
         if link not in found:
             found.append(link)
     return found[:10]
@@ -202,12 +210,14 @@ async def email_timeout(view, message):
             pass
 
 class EmailView(discord.ui.View):
-    # Open Email as a link button, plus Click All Links for the email's links
-    def __init__(self, open_url: str | None, links: list[str]):
+    # Open Email as a link button, Download .eml, plus Click All Links for the email's links
+    def __init__(self, open_url: str | None, links: list[str], eml_url: str | None = None):
         super().__init__(timeout=600)
         self.message = None
         if open_url:
             self.add_item(discord.ui.Button(label="Open Email", style=discord.ButtonStyle.link, url=open_url))
+        if eml_url:
+            self.add_item(discord.ui.Button(label="Download .eml", style=discord.ButtonStyle.link, url=eml_url))
         if links:
             self.add_item(ClickAllButton(links))
 
@@ -216,7 +226,7 @@ class EmailView(discord.ui.View):
 
 class EmailLayout(discord.ui.LayoutView):
     # The inbox email as one container: subject, sender, preview, attachments and buttons
-    def __init__(self, subject: str, sender: str, recipient: str, intro: str, open_url: str, links: list[str], images: list[str], files: list):
+    def __init__(self, subject: str, sender: str, recipient: str, intro: str, open_url: str, links: list[str], images: list[str], files: list, eml_url: str | None = None):
         super().__init__(timeout=600)
         self.message = None
         body = [
@@ -230,6 +240,8 @@ class EmailLayout(discord.ui.LayoutView):
         if files:
             body += [discord.ui.Separator(), discord.ui.TextDisplay("**Attachments**\n" + "\n".join(f"[{name}]({url})" for name, url in files))]
         buttons = discord.ui.ActionRow(discord.ui.Button(label="Open Email", style=discord.ButtonStyle.link, url=open_url))
+        if eml_url:
+            buttons.add_item(discord.ui.Button(label="Download .eml", style=discord.ButtonStyle.link, url=eml_url))
         if links:
             buttons.add_item(ClickAllButton(links))
         body += [discord.ui.Separator(), buttons]
@@ -254,6 +266,15 @@ async def delete_smtp_account(session: aiohttp.ClientSession, address: str):
             async with session.delete(f"https://api.smtp.dev/accounts/{member.get('id')}") as response:
                 print(f"Deleted smtp.dev account {address}: {response.status}")
 
+def visible_text(text: str, content_type: str) -> str:
+    # The text a reader would see: HTML markup, styles and scripts removed
+    if content_type == "text/html":
+        soup = BeautifulSoup(text, "html.parser")
+        for tag in soup(["style", "script", "head", "title"]):
+            tag.decompose()
+        text = soup.get_text(" ")
+    return text.strip()
+
 def email_as_html(raw: bytes) -> bytes:
     msg = BytesParser(policy=policy.default).parsebytes(raw)
     body = msg.get_body(preferencelist=("html", "plain"))
@@ -261,13 +282,13 @@ def email_as_html(raw: bytes) -> bytes:
     content = body_text
     if body and body.get_content_type() == "text/plain" and body_text.strip():
         content = f"<pre>{html.escape(body_text)}</pre>"
-    if not body_text.strip():
-        # the chosen body was empty, so use every text part that has something in it
+    if not visible_text(body_text, body.get_content_type() if body else ""):
+        # the chosen body has no visible text (e.g. empty HTML), so use every text part that does
         parts = []
         for part in msg.walk():
             if part.get_content_type().startswith("text/") and not part.is_attachment():
                 text_part = part.get_content()
-                if text_part.strip():
+                if visible_text(text_part, part.get_content_type()):
                     parts.append(text_part if part.get_content_type() == "text/html" else f"<pre>{html.escape(text_part)}</pre>")
         if not parts:
             # nothing readable: list the parts so the archive shows what the email contains
@@ -319,17 +340,27 @@ async def rehost_email_images(raw: bytes, page_html: str) -> str:
                 print(f"Could not rehost email image {src[:60]}: {error!r}")
     return str(soup)
 
-async def archive_email(session: aiohttp.ClientSession, message: dict) -> str | None:
-    # Copies the message body to the vault so the "Open email" link still works after the message is deleted from smtp.dev
+async def archive_email(session: aiohttp.ClientSession, message: dict) -> tuple[str | None, str | None]:
+    # Copies the message to the vault so the "Open email" and "Download .eml" links still work after the message is deleted from smtp.dev
+    # Returns (html page url, raw .eml url)
+    raw_url = None
     try:
         async with session.get(f"https://api.smtp.dev{message.get('downloadUrl')}") as resp:
             raw = await resp.read()
+        name = message.get('id') or int(time.time())
+        try:
+            # the untouched email, so a bad archive can be inspected later
+            raw_url = await upload_file(io.BytesIO(raw), "eml", file_name=f"{name}.eml", mime_type="application/octet-stream")
+            if not valid_url(raw_url):
+                raw_url = None
+        except Exception as error:
+            print(f"Could not archive raw email {name}: {error!r}")
         page = await rehost_email_images(raw, email_as_html(raw).decode("utf-8"))
-        url = await upload_file(io.BytesIO(page.encode("utf-8")), "html", file_name=f"{message.get('id') or int(time.time())}.html", mime_type="text/html; charset=utf-8")
-        return url if valid_url(url) else None
+        url = await upload_file(io.BytesIO(page.encode("utf-8")), "html", file_name=f"{name}.html", mime_type="text/html; charset=utf-8")
+        return (url if valid_url(url) else None), raw_url
     except Exception as error:
         print(f"Could not archive email: {error!r}")
-        return None
+        return None, raw_url
 
 async def forward_unowned(session: aiohttp.ClientSession, address: str):
     # Sends every message in an address nobody owns to the unowned channel, deleting each one after it's sent
@@ -353,9 +384,9 @@ async def forward_unowned(session: aiohttp.ClientSession, address: str):
             )
             embed.set_author(name=f"From: {author.get('name')} ({author.get('address')})")
             embed.set_footer(text=f"To: {address}")
-            archived = await archive_email(session, message)
+            archived, eml_url = await archive_email(session, message)
             if archived:
-                await channel.send(embed=embed, view=EmailView(archived, []) if archived else None)
+                await channel.send(embed=embed, view=EmailView(archived, [], eml_url))
             await session.delete(f"https://api.smtp.dev{message.get('@id')}")
 
 CLEANUP_ENABLED = False  # set to True to let the sweep delete smtp.dev accounts nobody owns and saved emails that no longer exist
@@ -486,7 +517,7 @@ async def check_inboxes():
                                                         subject = message.get("subject") or "No subject"
                                                         intro = message.get("intro")
                                                         sender_line = f"{author.get('name')} ({author.get('address')})"
-                                                        archived = await archive_email(session, message)
+                                                        archived, eml_url = await archive_email(session, message)
                                                         if archived:
                                                             link = archived
                                                         else:
@@ -542,7 +573,7 @@ async def check_inboxes():
                                                                 images.append(url)
                                                             elif url:
                                                                 files.append((name, url))
-                                                        view = EmailLayout(subject, sender_line, recipient, email_preview(raw) or intro, link, links, images, files)
+                                                        view = EmailLayout(subject, sender_line, recipient, email_preview(raw) or intro, link, links, images, files, eml_url)
                                                         view.message = await discordUser.send(view=view)
                                                         if archived and not TESTING:
                                                             await session.delete(f"https://api.smtp.dev{message.get('@id')}")
