@@ -1,5 +1,5 @@
 # disuko
-import discord, aiohttp, asyncio, contextvars, logging, random, time, collections, io, platform, os, magic, re, json, hashlib, math, base64, qrcode, html, inspect, filetype, shutil, uvicorn
+import discord, aiohttp, asyncio, contextvars, logging, random, time, socket, ipaddress, collections, io, platform, os, magic, re, json, hashlib, math, base64, qrcode, html, inspect, filetype, shutil, uvicorn
 from discord import app_commands, ui # sku, Entitlement
 from dotenv import dotenv_values
 from database import SessionLocal, engine, check_and_add_column
@@ -129,6 +129,21 @@ def email_links(raw: bytes) -> list[str]:
             found.append(link)
     return found[:10]
 
+def is_public_https(link: str) -> bool:
+    # https only, and the host must resolve only to public addresses (no localhost, private or link-local)
+    parsed = urlparse(link)
+    if parsed.scheme != "https" or not parsed.hostname:
+        return False
+    try:
+        infos = socket.getaddrinfo(parsed.hostname, parsed.port or 443)
+    except OSError:
+        return False
+    for info in infos:
+        address = ipaddress.ip_address(info[4][0])
+        if address.is_private or address.is_loopback or address.is_link_local or address.is_reserved or address.is_multicast or address.is_unspecified:
+            return False
+    return True
+
 class EmailView(discord.ui.View):
     # Open Email is a link button. Click All Links For Me sends a GET request to each link in the email
     def __init__(self, open_url: str | None, links: list[str]):
@@ -148,6 +163,9 @@ class EmailView(discord.ui.View):
             results = []
             async with aiohttp.ClientSession(headers={"User-Agent": DISCORD_USER_AGENT}, timeout=aiohttp.ClientTimeout(total=15)) as session:
                 for link in self.links:
+                    if not is_public_https(link):
+                        results.append(f"skipped (not a public https link) {link}")
+                        continue
                     try:
                         async with session.get(link, allow_redirects=True) as resp:
                             results.append(f"{resp.status} {link}")
