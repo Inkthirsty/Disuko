@@ -255,7 +255,11 @@ def email_as_html(raw: bytes) -> bytes:
                 text_part = part.get_content()
                 if text_part.strip():
                     parts.append(text_part if part.get_content_type() == "text/html" else f"<pre>{html.escape(text_part)}</pre>")
-        content = "".join(parts) or "<p><em>This email has no text content.</em></p>"
+        if not parts:
+            # nothing readable: list the parts so the archive shows what the email contains
+            listing = "".join(f"<li>{html.escape(p.get_content_type())} ({len(p.get_payload(decode=True) or b'')} bytes)</li>" for p in msg.walk() if not p.is_multipart())
+            parts = [f"<p><em>No readable text. Parts in this email:</em></p><ul>{listing}</ul>"]
+        content = "".join(parts)
     title = html.escape(msg.get("subject", "Email"))
     return f"<!doctype html><meta charset='utf-8'><title>Email</title><h1>{title}</h1>{content}".encode("utf-8")
 
