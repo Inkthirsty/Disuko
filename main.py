@@ -259,12 +259,54 @@ def email_as_html(raw: bytes) -> bytes:
     title = html.escape(msg.get("subject", "Email"))
     return f"<!doctype html><meta charset='utf-8'><title>Email</title><h1>{title}</h1>{content}".encode("utf-8")
 
+async def rehost_email_images(raw: bytes, page_html: str) -> str:
+    # Re-uploads the email's images to the vault: inline cid: images from the email itself, and remote https images
+    soup = BeautifulSoup(page_html, "html.parser")
+    images = [tag for tag in soup.find_all("img") if tag.get("src")]
+    if not images:
+        return page_html
+    msg = BytesParser(policy=policy.default).parsebytes(raw)
+    inline = {}
+    for part in msg.walk():
+        cid = (part.get("Content-ID") or "").strip("<>")
+        if cid and part.get_content_maintype() == "image":
+            inline[cid] = (part.get_content_type(), part.get_payload(decode=True) or b"")
+    rehosted = {}
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as external:
+        for tag in images[:20]:
+            src = tag["src"]
+            if src in rehosted:
+                tag["src"] = rehosted[src]
+                continue
+            try:
+                if src.startswith("cid:") and src[4:] in inline:
+                    mime, data = inline[src[4:]]
+                elif src.startswith("https://") and is_public_https(src):
+                    async with external.get(src) as resp:
+                        mime = resp.headers.get("Content-Type", "").split(";")[0]
+                        if resp.status != 200 or not mime.startswith("image/") or int(resp.headers.get("Content-Length", 0) or 0) > 10_000_000:
+                            continue
+                        data = await resp.read()
+                else:
+                    continue
+                if len(data) > 10_000_000:
+                    continue
+                extension = mime.split("/")[1].replace("jpeg", "jpg").replace("svg+xml", "svg")
+                url = await upload_file(io.BytesIO(data), extension, file_name=f"img{len(rehosted)}.{extension}")
+                if url:
+                    rehosted[src] = url
+                    tag["src"] = url
+            except Exception as error:
+                print(f"Could not rehost email image {src[:60]}: {error!r}")
+    return str(soup)
+
 async def archive_email(session: aiohttp.ClientSession, message: dict) -> str | None:
     # Copies the message body to the vault so the "Open email" link still works after the message is deleted from smtp.dev
     try:
         async with session.get(f"https://api.smtp.dev{message.get('downloadUrl')}") as resp:
             raw = await resp.read()
-        url = await upload_file(io.BytesIO(email_as_html(raw)), "html", file_name=f"{message.get('id') or int(time.time())}.html", mime_type="text/html; charset=utf-8")
+        page = await rehost_email_images(raw, email_as_html(raw).decode("utf-8"))
+        url = await upload_file(io.BytesIO(page.encode("utf-8")), "html", file_name=f"{message.get('id') or int(time.time())}.html", mime_type="text/html; charset=utf-8")
         return url if valid_url(url) else None
     except Exception as error:
         print(f"Could not archive email: {error!r}")
